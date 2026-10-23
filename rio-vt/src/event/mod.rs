@@ -316,10 +316,17 @@ pub enum RioEvent {
         duration: crate::time::Duration,
     },
 
-    /// Desktop notification from OSC 9 or OSC 777.
+    /// Desktop notification from OSC 9 or OSC 777, with its originating pane.
     DesktopNotification {
+        route_id: usize,
         title: String,
         body: String,
+    },
+
+    /// A notification was clicked; focus its originating window, tab and pane.
+    FocusWindowFromNotification {
+        route_id: usize,
+        activation_token: Option<String>,
     },
 
     /// Shutdown request.
@@ -432,8 +439,15 @@ impl Debug for RioEvent {
                 f,
                 "CommandFinished route {route_id} status {exit_status:?} after {duration:?}"
             ),
-            RioEvent::DesktopNotification { title, body } => {
-                write!(f, "DesktopNotification({title}, {body})")
+            RioEvent::DesktopNotification {
+                route_id,
+                title,
+                body,
+            } => {
+                write!(f, "DesktopNotification(route={route_id}, {title}, {body})")
+            }
+            RioEvent::FocusWindowFromNotification { .. } => {
+                write!(f, "FocusWindowFromNotification")
             }
             RioEvent::Exit => write!(f, "Exit"),
             RioEvent::Quit => write!(f, "Quit"),
