@@ -441,7 +441,7 @@ impl Listener {
             RioEvent::Bell(_) => {
                 self.delegate.action(self.surface_id, Action::RingBell);
             }
-            RioEvent::DesktopNotification { title, body } => {
+            RioEvent::DesktopNotification { title, body, .. } => {
                 // A program can send an OSC as long as the parser's cap.
                 let title = notification_text(&title, NOTIFICATION_TITLE_MAX);
                 let body = notification_text(&body, NOTIFICATION_BODY_MAX);

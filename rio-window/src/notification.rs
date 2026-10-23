@@ -117,17 +117,56 @@ impl Notification {
     ///
     /// Returns immediately; the platform call runs on a background thread.
     pub fn show(self) {
+        self.post(None);
+    }
+
+    /// Post the notification and call `on_activate` once if it is clicked.
+    ///
+    /// On Linux the callback receives the compositor's activation token when
+    /// the notification server supplies one (notably on Wayland); without it
+    /// the compositor may refuse to focus the window. Servers without action
+    /// support cannot report clicks. On Windows and macOS the token is always
+    /// `None`; macOS needs an app bundle, and a notification-center delegate
+    /// installed by someone else is never replaced.
+    ///
+    /// The callback may run on any thread and should return promptly, e.g. by
+    /// sending an event to the UI thread. It is dropped without being called
+    /// if the notification is closed, cannot be delivered, or the platform
+    /// does not support activation. The number of retained callbacks is
+    /// bounded; the oldest notifications may stay visible without activation.
+    pub fn show_with_activation(
+        self,
+        on_activate: impl FnOnce(Option<String>) + Send + 'static,
+    ) {
+        self.post(Some(Box::new(on_activate)));
+    }
+
+    #[allow(unused_variables)]
+    fn post(self, on_activate: Option<Activation>) {
         #[cfg(any(macos_platform, windows_platform, x11_platform, wayland_platform))]
         {
             let spawned = std::thread::Builder::new()
                 .name("rio-notification".into())
-                .spawn(move || crate::platform_impl::notification::show(&self));
+                .spawn(move || {
+                    crate::platform_impl::notification::show(&self, on_activate)
+                });
 
             if let Err(err) = spawned {
                 tracing::warn!("failed to spawn notification thread: {err}");
             }
         }
     }
+}
+
+/// Callback for a clicked notification, with the activation token if any.
+#[allow(dead_code)]
+pub(crate) type Activation = Box<dyn FnOnce(Option<String>) + Send + 'static>;
+
+// User callbacks must not unwind through native event handlers or kill a
+// persistent notification worker.
+#[allow(dead_code)]
+pub(crate) fn activate(callback: Activation, token: Option<String>) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(token)));
 }
 
 #[cfg(test)]

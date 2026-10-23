@@ -1,11 +1,44 @@
 //! Toast notifications through WinRT.
 
-use crate::notification::Notification;
-use windows::core::HSTRING;
+use crate::notification::{activate, Activation, Notification};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use windows::core::{IInspectable, HSTRING};
 use windows::Data::Xml::Dom::XmlDocument;
-use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+use windows::Foundation::TypedEventHandler;
+use windows::UI::Notifications::{
+    ToastDismissalReason, ToastDismissedEventArgs, ToastFailedEventArgs,
+    ToastNotification, ToastNotificationManager,
+};
 
-pub(crate) fn show(notification: &Notification) {
+const MAX_PENDING: usize = 64;
+
+// Keeps the native toast alive for its in-process activation events, without
+// reference cycles through the handlers.
+struct Pending {
+    _toast: ToastNotification,
+    callback: Activation,
+}
+
+fn pending() -> &'static Mutex<BTreeMap<u64, Pending>> {
+    static PENDING: OnceLock<Mutex<BTreeMap<u64, Pending>>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn finish(id: u64, activated: bool) {
+    let entry = pending()
+        .lock()
+        .ok()
+        .and_then(|mut entries| entries.remove(&id));
+    if let Some(entry) = entry {
+        if activated {
+            activate(entry.callback, None);
+        }
+    }
+}
+
+pub(crate) fn show(notification: &Notification, on_activate: Option<Activation>) {
     let Ok(xml) = XmlDocument::new() else {
         return;
     };
@@ -30,7 +63,63 @@ pub(crate) fn show(notification: &Notification) {
     let Ok(notifier) = notifier else {
         return;
     };
-    let _ = notifier.Show(&toast);
+    let Some(callback) = on_activate else {
+        let _ = notifier.Show(&toast);
+        return;
+    };
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let registered = toast
+        .Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
+            move |_, _| {
+                finish(id, true);
+                Ok(())
+            },
+        ))
+        .and_then(|_| {
+            toast.Dismissed(&TypedEventHandler::<
+                ToastNotification,
+                ToastDismissedEventArgs,
+            >::new(move |_, args| {
+                // A timed-out banner can still be clicked in Action Center.
+                let reason = args.as_ref().and_then(|args| args.Reason().ok());
+                if reason != Some(ToastDismissalReason::TimedOut) {
+                    finish(id, false);
+                }
+                Ok(())
+            }))
+        })
+        .and_then(|_| {
+            toast.Failed(
+                &TypedEventHandler::<ToastNotification, ToastFailedEventArgs>::new(
+                    move |_, _| {
+                        finish(id, false);
+                        Ok(())
+                    },
+                ),
+            )
+        });
+    if registered.is_err() {
+        let _ = notifier.Show(&toast);
+        return;
+    }
+    if let Ok(mut entries) = pending().lock() {
+        // Notification history may outlive its in-process events. Bound the
+        // retained callbacks even if Windows never reports dismissal.
+        if entries.len() >= MAX_PENDING {
+            entries.pop_first();
+        }
+        entries.insert(
+            id,
+            Pending {
+                _toast: toast.clone(),
+                callback,
+            },
+        );
+    }
+    if notifier.Show(&toast).is_err() {
+        finish(id, false);
+    }
 }
 
 fn toast_xml(title: &str, body: &str) -> String {
