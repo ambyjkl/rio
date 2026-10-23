@@ -1,3 +1,5 @@
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod fork_cwd_tests;
 pub mod renderable;
 pub mod title;
 

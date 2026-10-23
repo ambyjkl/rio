@@ -1,6 +1,8 @@
 #![cfg(unix)]
 
 mod child;
+#[cfg(test)]
+mod fork_tests;
 #[cfg(target_os = "macos")]
 mod macos;
 mod signals;
@@ -804,6 +806,8 @@ pub fn default_shell_program() -> String {
         .unwrap_or_default()
 }
 
+/// Fork a shell in `working_directory`, or inherit Rio's directory when unset.
+/// A directory change failure exits the child with status 127, like exec failure.
 // The same parameters as `create_pty_with_spawn`, in the same order.
 #[allow(clippy::too_many_arguments)]
 pub fn create_pty_with_fork(
@@ -856,8 +860,10 @@ pub fn create_pty_with_fork(
     } {
         0 => {
             if let Some(dir) = &working_directory {
-                unsafe {
-                    libc::chdir(dir.as_ptr());
+                if unsafe { libc::chdir(dir.as_ptr()) } == -1 {
+                    // Do not run the shell in an unintended directory or return
+                    // into the terminal application when chdir fails.
+                    unsafe { libc::_exit(127) }
                 }
             }
             set_child_envs(envs);
