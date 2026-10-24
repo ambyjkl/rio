@@ -33,6 +33,14 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+fn current_index_after_tab_close(current: usize, closed: usize) -> usize {
+    if closed <= current {
+        current.saturating_sub(1)
+    } else {
+        current
+    }
+}
+
 // Global atomic counter for generating unique route IDs
 static ROUTE_ID_COUNTER: AtomicUsize = AtomicUsize::new(1);
 
@@ -1358,7 +1366,14 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
     }
 
     #[inline]
-    pub fn close_current_context(&mut self, sugarloaf: &mut impl PanelImages) {
+    pub fn close_context_at_index(
+        &mut self,
+        index: usize,
+        sugarloaf: &mut impl PanelImages,
+    ) {
+        if index >= self.contexts.len() {
+            return;
+        }
         if self.contexts.len() == 1 {
             // MacOS: Close last tab will work, leading to hide and
             // keep Rio running in background.
@@ -1370,15 +1385,12 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
             return;
         }
 
-        let index_to_remove = self.current_index;
-
-        // Remove all rich text from the grid before removing the context
-        self.contexts[index_to_remove].remove_from_sugarloaf(sugarloaf);
-        self.contexts.remove(index_to_remove);
-
-        // The neighbour is selected only now, so no focus report goes to
-        // the pane that just went away.
-        self.set_current(index_to_remove.saturating_sub(1));
+        let current_index = current_index_after_tab_close(self.current_index, index);
+        // Remove the clicked tab without first focusing it. Closing a background
+        // tab must preserve the active terminal, including its selected split.
+        self.contexts[index].remove_from_sugarloaf(sugarloaf);
+        self.contexts.remove(index);
+        self.set_current(current_index);
 
         self.keep_only_active_context_visible(sugarloaf);
     }
@@ -1894,6 +1906,15 @@ pub mod test {
 
         // Nothing but the two enable replies rode the event path.
         assert_eq!(recorder.0.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn closing_background_tabs_preserves_the_active_tab() {
+        assert_eq!(current_index_after_tab_close(2, 0), 1);
+        assert_eq!(current_index_after_tab_close(1, 2), 1);
+        assert_eq!(current_index_after_tab_close(0, 2), 0);
+        assert_eq!(current_index_after_tab_close(2, 2), 1);
+        assert_eq!(current_index_after_tab_close(0, 0), 0);
     }
 
     #[test]
@@ -2494,7 +2515,7 @@ mod sugarloaf_free {
             .collect();
 
         let mut images = Images::default();
-        cm.close_current_context(&mut images);
+        cm.close_context_at_index(cm.current_index(), &mut images);
         assert_eq!(sorted(images.cleared), vec![1, 2]);
         assert_eq!(sorted(images.removed_routes), sorted(routes));
         assert_eq!(cm.len(), 1);
@@ -2620,7 +2641,7 @@ mod sugarloaf_free {
 
         cm.select_tab(0);
         let mut images = Images::default();
-        cm.close_current_context(&mut images);
+        cm.close_context_at_index(cm.current_index(), &mut images);
         assert_eq!(cm.len(), 1);
         assert_eq!(
             cm.contexts[0].panel_count(),

@@ -335,7 +335,7 @@ fn mouse_selection_claims_wayland_primary_independently_of_copy_on_select() {
         program: Some("/bin/sh".into()),
         args: vec!["-c".into(), format!("printf '{TEXT}\\n'; exec sleep 30")],
     };
-    let app = Application::new(config, None, &event_loop, None);
+    let app = Application::new(config, None, &event_loop, None, Default::default());
     let now = Instant::now();
     let mut test_app = TestApp {
         app,
