@@ -36,6 +36,8 @@ struct TestPty {
     stopped: Option<mpsc::Sender<()>>,
     /// The child's exit, reported on the child event token.
     exit: Option<corcovado::Registration>,
+    sizes: Vec<WinsizeBuilder>,
+    fail_resize_call: Option<usize>,
 }
 
 impl Read for TestPty {
@@ -188,9 +190,14 @@ impl ProcessReadWrite for TestPty {
     fn write_token(&self) -> corcovado::Token {
         1.into()
     }
-    fn set_winsize(&mut self, _: WinsizeBuilder) -> io::Result<()> {
+    fn set_winsize(&mut self, size: WinsizeBuilder) -> io::Result<()> {
         self.winsize_calls += 1;
-        Ok(())
+        self.sizes.push(size);
+        if self.fail_resize_call == Some(self.sizes.len()) {
+            Err(io::Error::from(ErrorKind::Other))
+        } else {
+            Ok(())
+        }
     }
     fn register(
         &mut self,
@@ -296,6 +303,8 @@ fn test_pty(bytes: Vec<u8>, ending: Option<ErrorKind>) -> TestPty {
         deregister_calls: 0,
         winsize_calls: 0,
         raw_error: None,
+        sizes: Vec::new(),
+        fail_resize_call: None,
         has_child: true,
         stopped: None,
         exit: None,
@@ -824,6 +833,8 @@ fn a_stuck_write_is_not_retried_when_more_arrives() {
     let machine = Machine::new(
         Arc::new(TerminalLock::new(terminal)),
         TestPty {
+            sizes: Vec::new(),
+            fail_resize_call: None,
             // A query among the output: its reply must wait too.
             bytes: io::Cursor::new(b"out\x1b[cput".to_vec()),
             ending: None,
@@ -944,6 +955,8 @@ fn a_parser_reply_is_written_without_the_event_loop() {
     let machine = Machine::new(
         Arc::new(TerminalLock::new(terminal)),
         TestPty {
+            sizes: Vec::new(),
+            fail_resize_call: None,
             // Primary device attributes, then text.
             bytes: io::Cursor::new(b"\x1b[cok".to_vec()),
             ending: None,
@@ -1162,6 +1175,8 @@ fn waiter_against_a_pile(chunks: u8) -> PileWaiter {
     let mut machine = Machine::new(
         Arc::clone(&terminal),
         TestPty {
+            sizes: Vec::new(),
+            fail_resize_call: None,
             bytes: io::Cursor::new(payload),
             ending: None,
             exhausted: None,
@@ -1292,6 +1307,8 @@ fn spawn_reader(payload: Vec<u8>, piled: Option<u8>, listener: OnTitle) -> Spawn
     let machine = Machine::new(
         Arc::clone(&terminal),
         TestPty {
+            sizes: Vec::new(),
+            fail_resize_call: None,
             bytes: io::Cursor::new(payload),
             feed: None,
             idle: None,
@@ -1497,6 +1514,8 @@ fn replies_keep_their_place_before_an_owner_answer_in_the_same_read() {
     let machine = Machine::new(
         Arc::clone(&terminal),
         TestPty {
+            sizes: Vec::new(),
+            fail_resize_call: None,
             bytes: io::Cursor::new(b"\x1b[6n\x1b[14t\x1b[c".to_vec()),
             feed: None,
             idle: None,
@@ -1594,6 +1613,8 @@ fn a_waiting_thread_gets_the_terminal_after_the_current_chunk() {
         let mut machine = Machine::new(
             Arc::clone(&terminal),
             TestPty {
+                sizes: Vec::new(),
+                fail_resize_call: None,
                 bytes: io::Cursor::new(payload),
                 ending: None,
                 exhausted: None,
@@ -1699,6 +1720,8 @@ fn a_scrolling_burst_wakes_the_ui_thread_once() {
     let machine = Machine::new(
         Arc::new(TerminalLock::new(terminal)),
         TestPty {
+            sizes: Vec::new(),
+            fail_resize_call: None,
             bytes: io::Cursor::new(burst),
             ending: None,
             feed: None,
@@ -1735,6 +1758,74 @@ fn a_scrolling_burst_wakes_the_ui_thread_once() {
 }
 
 #[test]
+fn refresh_requests_redraw_without_input_or_grid_resize() {
+    let machine = machine(Vec::new(), None);
+    let size = crate::event::WindowSize {
+        rows: 24,
+        cols: 80,
+        width: 800,
+        height: 480,
+    };
+    let channel = machine.channel();
+    channel.send(Msg::Refresh(size)).unwrap();
+    channel.send(Msg::Shutdown).unwrap();
+    let (machine, _) = machine.spawn().join().unwrap();
+    let sizes: Vec<_> = machine
+        .pty
+        .sizes
+        .iter()
+        .map(|size| (size.rows, size.cols, size.width, size.height))
+        .collect();
+    assert_eq!(sizes, [(24, 81, 801, 480), (24, 80, 800, 480)]);
+    assert!(machine.pty.writer.recorded().is_empty());
+    let terminal = machine.terminal.lock();
+    assert_eq!(terminal.columns(), 80);
+    assert_eq!(terminal.screen_lines(), 24);
+}
+
+#[test]
+fn refresh_restores_size_even_if_the_first_resize_fails() {
+    let mut machine = machine(Vec::new(), None);
+    machine.pty.fail_resize_call = Some(1);
+    let size = crate::event::WindowSize {
+        rows: 24,
+        cols: 80,
+        width: 800,
+        height: 480,
+    };
+    assert!(machine.refresh_pty(size).is_err());
+    assert_eq!(machine.pty.sizes.len(), 2);
+    let restored = &machine.pty.sizes[1];
+    assert_eq!(
+        (
+            restored.rows,
+            restored.cols,
+            restored.width,
+            restored.height
+        ),
+        (size.rows, size.cols, size.width, size.height)
+    );
+}
+
+#[test]
+fn refresh_handles_maximum_dimensions_without_overflow() {
+    let mut machine = machine(Vec::new(), None);
+    for cols in [i16::MAX as u16, u16::MAX] {
+        machine.pty.sizes.clear();
+        let size = crate::event::WindowSize {
+            rows: u16::MAX,
+            cols,
+            width: u16::MAX,
+            height: u16::MAX,
+        };
+        machine.refresh_pty(size).unwrap();
+        assert_eq!(machine.pty.sizes[0].cols, cols - 1);
+        assert_eq!(machine.pty.sizes[1].cols, cols);
+        assert_eq!(machine.pty.sizes[1].width, u16::MAX);
+    }
+}
+
+#[test]
 fn explicit_shutdown_finalizes_once() {
     let machine = machine(Vec::new(), None);
     machine.channel().send(Msg::Shutdown).unwrap();
@@ -1767,6 +1858,8 @@ fn a_fence_in_a_later_write_waits_for_the_owners_answer() {
     let machine = Machine::new(
         Arc::new(TerminalLock::new(terminal)),
         TestPty {
+            sizes: Vec::new(),
+            fail_resize_call: None,
             bytes: io::Cursor::new(b"\x1b[14t".to_vec()),
             feed: Some(feed),
             idle: Some(idle_tx),
@@ -1899,6 +1992,8 @@ fn a_declined_query_lifts_the_fence_without_writing() {
     let machine = Machine::new(
         Arc::new(TerminalLock::new(terminal)),
         TestPty {
+            sizes: Vec::new(),
+            fail_resize_call: None,
             bytes: io::Cursor::new(b"\x1b[14t".to_vec()),
             feed: Some(feed),
             idle: Some(idle_tx),
