@@ -1,9 +1,9 @@
 #[cfg(test)]
 mod compute_tests;
 #[cfg(test)]
-mod split_tests;
-#[cfg(test)]
 mod route_tests;
+#[cfg(test)]
+mod split_tests;
 
 use crate::context::Context;
 use crate::mouse::Mouse;
