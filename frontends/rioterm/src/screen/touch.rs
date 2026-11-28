@@ -82,21 +82,36 @@ impl TouchZoom {
     }
 }
 
+/// Handle a touch event. With `inertia`, a swipe that lifts at speed keeps
+/// scrolling; the return value says that a glide started and the caller
+/// must run its timer.
 #[inline]
 pub fn on_touch(
     route: &mut Route,
     touch: Touch,
     clipboard: &mut rio_backend::clipboard::Clipboard,
-) {
+    inertia: bool,
+) -> bool {
     match touch.phase {
         TouchPhase::Started => {
+            // A new touch grabs the content.
+            if inertia {
+                route.window.screen.inertia_cancel();
+            }
             on_touch_start(route, touch, clipboard);
         }
-        TouchPhase::Moved => on_touch_motion(route, touch, clipboard),
-        TouchPhase::Ended | TouchPhase::Cancelled => {
-            on_touch_end(route, touch, clipboard)
+        TouchPhase::Moved => on_touch_motion(route, touch, clipboard, inertia),
+        TouchPhase::Ended => {
+            return on_touch_end(route, touch, clipboard, inertia);
+        }
+        TouchPhase::Cancelled => {
+            if inertia {
+                route.window.screen.inertia_cancel();
+            }
+            on_touch_end(route, touch, clipboard, false);
         }
     }
+    false
 }
 
 #[inline]
@@ -127,6 +142,7 @@ fn on_touch_motion(
     route: &mut Route,
     touch: Touch,
     clipboard: &mut rio_backend::clipboard::Clipboard,
+    inertia: bool,
 ) {
     let touch_purpose = route.window.screen.touch_purpose();
     match touch_purpose {
@@ -162,13 +178,13 @@ fn on_touch_motion(
                     .on_left_click(route.window.screen.mouse_position(0), clipboard);
 
                 // Apply motion since touch start.
-                on_touch_motion(route, touch, clipboard);
+                on_touch_motion(route, touch, clipboard, inertia);
             } else if delta_y.abs() > MAX_TAP_DISTANCE {
                 tracing::info!("tap to scroll");
                 // Update gesture state.
                 *touch_purpose = TouchPurpose::Scroll(*start);
                 // Apply motion since touch start.
-                on_touch_motion(route, touch, clipboard);
+                on_touch_motion(route, touch, clipboard, inertia);
             } else {
                 tracing::info!("tap normal");
             }
@@ -192,6 +208,13 @@ fn on_touch_motion(
             // Calculate delta and update last touch position.
             let delta_y = touch.location.y - last_touch.location.y;
             *touch_purpose = TouchPurpose::Scroll(touch);
+            if inertia && delta_y != 0. {
+                let target = route.window.screen.ctx().current_grid().current;
+                route
+                    .window
+                    .screen
+                    .inertia_track(target, delta_y, Instant::now());
+            }
             route.window.screen.scroll(0., delta_y);
             tracing::info!("scroll motion: {}", delta_y);
         }
@@ -212,8 +235,10 @@ fn on_touch_end(
     route: &mut Route,
     touch: Touch,
     clipboard: &mut rio_backend::clipboard::Clipboard,
-) {
-    on_touch_motion(route, touch, clipboard);
+    inertia: bool,
+) -> bool {
+    on_touch_motion(route, touch, clipboard, inertia);
+    let mut glide = false;
 
     let touch_purpose = route.window.screen.touch_purpose();
     match touch_purpose {
@@ -268,8 +293,12 @@ fn on_touch_end(
         // Reset touch state on scroll finish.
         TouchPurpose::Scroll(_) => {
             *touch_purpose = Default::default();
+            if inertia {
+                glide = route.window.screen.inertia_release(Instant::now());
+            }
             tracing::info!("scroll end");
         }
         TouchPurpose::None => (),
     }
+    glide
 }

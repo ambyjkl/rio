@@ -172,6 +172,40 @@ impl Application<'_> {
         )
     }
 
+    /// Wayland compositors send no momentum after a touchpad flick, so Rio
+    /// provides it. Other platforms already do.
+    fn inertia_enabled(&self, event_loop: &ActiveEventLoop) -> bool {
+        self.config.scroll.inertia
+            && matches!(
+                event_loop.display_handle().map(|handle| handle.as_raw()),
+                Ok(raw_window_handle::RawDisplayHandle::Wayland(_))
+            )
+    }
+
+    fn inertia_timer(window_id: rio_backend::event::WindowId) -> TimerId {
+        TimerId::new(Topic::ScrollInertia, u64::from(window_id) as usize)
+    }
+
+    /// Run the timer that steps a glide.
+    fn start_inertia(scheduler: &mut Scheduler, window_id: rio_backend::event::WindowId) {
+        let event =
+            EventPayload::new(RioEventType::Rio(RioEvent::ScrollInertiaTick), window_id);
+        scheduler.schedule(
+            event,
+            Duration::from_millis(8),
+            true,
+            Self::inertia_timer(window_id),
+        );
+    }
+
+    /// End a glide: a touch, a click, a key, or the wheel being used.
+    fn stop_inertia(&mut self, window_id: rio_backend::event::WindowId) {
+        if let Some(route) = self.router.routes.get_mut(&window_id) {
+            route.window.screen.inertia_cancel();
+        }
+        self.scheduler.unschedule(Self::inertia_timer(window_id));
+    }
+
     fn handle_audio_bell(&mut self, window_id: rio_backend::event::WindowId) {
         #[cfg(target_os = "linux")]
         if self
@@ -1353,6 +1387,18 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                     route.request_redraw();
                 }
             }
+            RioEventType::Rio(RioEvent::ScrollInertiaTick) => {
+                let gliding =
+                    self.router.routes.get_mut(&window_id).is_some_and(|route| {
+                        let gliding =
+                            route.window.screen.inertia_tick(std::time::Instant::now());
+                        route.request_redraw();
+                        gliding
+                    });
+                if !gliding {
+                    self.scheduler.unschedule(Self::inertia_timer(window_id));
+                }
+            }
             RioEventType::Rio(RioEvent::Bell(route_id)) => {
                 self.ring_bell(window_id, route_id);
             }
@@ -1839,6 +1885,23 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
         // The event loop keys on rio-window's id; the router keys on the
         // core's `WindowId`. Convert once at this boundary.
         let window_id: rio_backend::event::WindowId = window_id.into();
+
+        // A click or a key grabs the content a flick set gliding.
+        if matches!(
+            event,
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            } | WindowEvent::KeyboardInput {
+                event: rio_window::event::KeyEvent {
+                    state: ElementState::Pressed,
+                    ..
+                },
+                ..
+            } | WindowEvent::Focused(false)
+        ) {
+            self.stop_inertia(window_id);
+        }
 
         let route = match self.router.routes.get_mut(&window_id) {
             Some(window) => window,
@@ -2639,8 +2702,14 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                     return;
                 };
 
+                let inertia = self.inertia_enabled(event_loop);
+                let route = self.router.routes.get_mut(&window_id).unwrap();
                 match delta {
                     MouseScrollDelta::LineDelta(columns, lines) => {
+                        if inertia {
+                            route.window.screen.inertia_cancel();
+                            self.scheduler.unschedule(Self::inertia_timer(window_id));
+                        }
                         // One wheel notch is one line/column. Convert
                         // with the cell size: scroll() divides the
                         // accumulated pixels by it, and converting
@@ -2667,6 +2736,11 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                                 // Reset offset to zero.
                                 route.window.screen.mouse.accumulated_scroll =
                                     Default::default();
+                                if inertia {
+                                    route.window.screen.inertia_cancel();
+                                    self.scheduler
+                                        .unschedule(Self::inertia_timer(window_id));
+                                }
                             }
                             TouchPhase::Moved => {
                                 // When the angle between (x, 0) and (x, y) is lower than ~25 degrees
@@ -2677,11 +2751,31 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                                     lpos.x = 0.;
                                 }
 
+                                if inertia {
+                                    route.window.screen.inertia_track(
+                                        scroll_target,
+                                        lpos.y,
+                                        std::time::Instant::now(),
+                                    );
+                                    self.scheduler
+                                        .unschedule(Self::inertia_timer(window_id));
+                                }
                                 route.window.screen.scroll_in_context(
                                     scroll_target,
                                     lpos.x,
                                     lpos.y,
                                 );
+                            }
+                            // The fingers lifted (`axis_stop`).
+                            TouchPhase::Ended => {
+                                if inertia
+                                    && route
+                                        .window
+                                        .screen
+                                        .inertia_release(std::time::Instant::now())
+                                {
+                                    Self::start_inertia(&mut self.scheduler, window_id);
+                                }
                             }
                             _ => (),
                         }
@@ -2797,7 +2891,14 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                 }
             }
             WindowEvent::Touch(touch) => {
-                on_touch(route, touch, &mut self.router.clipboard);
+                let inertia = self.inertia_enabled(event_loop);
+                let route = self.router.routes.get_mut(&window_id).unwrap();
+                if inertia && touch.phase == TouchPhase::Started {
+                    self.scheduler.unschedule(Self::inertia_timer(window_id));
+                }
+                if on_touch(route, touch, &mut self.router.clipboard, inertia) {
+                    Self::start_inertia(&mut self.scheduler, window_id);
+                }
             }
 
             WindowEvent::Focused(focused) => {

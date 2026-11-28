@@ -326,6 +326,15 @@ This section documents the *[scroll]* table of the configuration file.
 
 	Default: _1.0_
 
+*inertia* = _<boolean>_
+
+	Keep scrolling the scrollback after a touchpad or touchscreen flick, slowing down
+	until it stops. Wayland compositors do not provide this, so Rio does.
+	It has no effect on other platforms, which already send momentum, nor
+	in full-screen programs or when mouse reporting is on.
+
+	Default: _true_
+
 # NAVIGATION
 
 This section documents the *[navigation]* table of the configuration file.

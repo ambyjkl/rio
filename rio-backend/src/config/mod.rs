@@ -75,6 +75,9 @@ pub struct Scroll {
         deserialize_with = "deserialize_scroll_divider"
     )]
     pub divider: f64,
+    /// Keep scrolling after a touchpad flick (Wayland only).
+    #[serde(default = "default_bool_true")]
+    pub inertia: bool,
 }
 
 fn default_scroll_multiplier() -> f64 {
@@ -129,6 +132,7 @@ impl Default for Scroll {
         Scroll {
             multiplier: 3.0,
             divider: 1.0,
+            inertia: true,
         }
     }
 }
@@ -1465,6 +1469,12 @@ mod tests {
     fn test_scroll_values_are_kept_when_valid() {
         let scroll = scroll_config("scroll-valid", "multiplier = 5.0\ndivider = 2.0");
         assert_eq!((scroll.multiplier, scroll.divider), (5.0, 2.0));
+    }
+
+    #[test]
+    fn test_scroll_inertia_defaults_on_and_can_be_turned_off() {
+        assert!(scroll_config("scroll-inertia-default", "multiplier = 3.0").inertia);
+        assert!(!scroll_config("scroll-inertia-off", "inertia = false").inertia);
     }
 
     #[test]

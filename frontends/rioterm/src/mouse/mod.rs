@@ -7,6 +7,8 @@ use rio_window::event::ElementState;
 use rio_window::event::MouseButton;
 use std::time::Instant;
 
+pub mod inertia;
+
 #[derive(Default, Debug)]
 pub struct AccumulatedScroll {
     /// Scroll we should perform along `x` axis.
@@ -27,6 +29,10 @@ pub struct Mouse {
     pub last_click_button: MouseButton,
     pub click_state: ClickState,
     pub accumulated_scroll: AccumulatedScroll,
+    /// Touchpad velocity tracking, and the glide after a flick.
+    pub inertia: inertia::Inertia,
+    /// Pane the touchpad scroll, and so the glide after it, belongs to.
+    pub inertia_target: Option<taffy::NodeId>,
     /// Pane whose fractional wheel/touchpad delta is being accumulated.
     pub scroll_target: Option<usize>,
     pub square_side: Side,
@@ -69,6 +75,8 @@ impl Default for Mouse {
             inside_text_area: Default::default(),
             on_border: false,
             accumulated_scroll: AccumulatedScroll::default(),
+            inertia: inertia::Inertia::default(),
+            inertia_target: None,
             scroll_target: None,
             x: 0.0,
             y: 0.0,

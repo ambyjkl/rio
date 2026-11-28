@@ -351,6 +351,9 @@ pub enum RioEvent {
     /// Selection scroll tick — auto-scroll while dragging outside viewport.
     SelectionScrollTick,
 
+    /// Inertial scroll tick: the glide after a touchpad flick.
+    ScrollInertiaTick,
+
     /// Update terminal screen colors.
     ///
     /// The first usize is the route_id, the second is the color index to change.
@@ -480,6 +483,7 @@ impl Debug for RioEvent {
                 write!(f, "BlinkCursor {timeout} {route_id}")
             }
             RioEvent::SelectionScrollTick => write!(f, "SelectionScrollTick"),
+            RioEvent::ScrollInertiaTick => write!(f, "ScrollInertiaTick"),
             RioEvent::Noop => write!(f, "Noop"),
             RioEvent::Copy(_) => write!(f, "Copy"),
             RioEvent::Paste => write!(f, "Paste"),
