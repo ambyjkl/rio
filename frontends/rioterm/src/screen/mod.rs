@@ -3924,6 +3924,87 @@ impl Screen<'_> {
         self.context_manager.set_window_focus(is_focused);
     }
 
+    /// Whether a scroll in this pane moves its scrollback, the one case a
+    /// glide after a touchpad flick makes sense for. Mouse reporting and
+    /// full-screen programs turn scrolling into discrete input instead.
+    fn scrolls_scrollback(&self, context_id: taffy::NodeId) -> bool {
+        self.ctx()
+            .current_grid()
+            .contexts()
+            .get(&context_id)
+            .is_some_and(|item| {
+                let mode = item.context().terminal.lock().mode();
+                !mode.intersects(Mode::MOUSE_MODE | Mode::ALT_SCREEN)
+                    || mode.contains(Mode::VI)
+            })
+    }
+
+    /// Touchpad movement over a pane while the fingers are down.
+    pub fn inertia_track(
+        &mut self,
+        context_id: taffy::NodeId,
+        dy: f64,
+        now: std::time::Instant,
+    ) {
+        if self.mouse.inertia_target != Some(context_id) {
+            self.mouse.inertia.cancel();
+            self.mouse.inertia_target = Some(context_id);
+        }
+        self.mouse.inertia.track(now, 0.0, dy);
+    }
+
+    /// The fingers lifted. Returns whether the content keeps gliding.
+    pub fn inertia_release(&mut self, now: std::time::Instant) -> bool {
+        let Some(target) = self.mouse.inertia_target else {
+            return false;
+        };
+        if !self.scrolls_scrollback(target) {
+            self.inertia_cancel();
+            return false;
+        }
+        self.mouse.inertia.release(now)
+    }
+
+    pub fn inertia_cancel(&mut self) {
+        self.mouse.inertia.cancel();
+        self.mouse.inertia_target = None;
+    }
+
+    /// Advance the glide. Returns whether it goes on, for the caller's
+    /// timer; it ends at a scrollback edge, with the pane or when the
+    /// program starts handling the wheel itself.
+    pub fn inertia_tick(&mut self, now: std::time::Instant) -> bool {
+        let Some(target) = self.mouse.inertia_target else {
+            return false;
+        };
+        if !self.scrolls_scrollback(target) {
+            self.inertia_cancel();
+            return false;
+        }
+        let Some((_, dy)) = self.mouse.inertia.tick(now) else {
+            self.inertia_cancel();
+            return false;
+        };
+
+        self.scroll_in_context(target, 0.0, dy);
+
+        let at_edge = self
+            .ctx()
+            .current_grid()
+            .contexts()
+            .get(&target)
+            .is_some_and(|item| {
+                let terminal = item.context().terminal.lock();
+                (dy > 0.0 && terminal.display_offset() >= terminal.history_size())
+                    || (dy < 0.0 && terminal.display_offset() == 0)
+            });
+        if at_edge || !self.mouse.inertia.is_gliding() {
+            self.inertia_cancel();
+            return false;
+        }
+        true
+    }
+
     #[inline]
     pub fn scroll(&mut self, new_scroll_x_px: f64, new_scroll_y_px: f64) {
         self.scroll_in_context(

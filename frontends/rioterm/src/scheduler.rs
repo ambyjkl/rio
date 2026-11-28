@@ -29,6 +29,7 @@ pub enum Topic {
     UpdateConfig,
     CursorBlinking,
     SelectionScrolling,
+    ScrollInertia,
     ProgressTimeout,
 }
 
