@@ -529,6 +529,34 @@ mod test {
         );
     }
 
+    /// A theme such as Pure builds PS1 as a preprompt, promptinit's
+    /// `prompt_newline` (`\n%{\r%}`) and the prompt proper, and later
+    /// rebuilds it by keeping only what follows the last newline. The
+    /// marks must sit after that newline, or the theme no longer finds
+    /// it, keeps the whole old prompt and draws it a second time.
+    #[cfg(unix)]
+    #[test]
+    fn zsh_integration_keeps_marks_after_the_prompt_newline() {
+        let rc = "autoload -Uz add-zsh-hook\n\
+                  theme_precmd() { PS1=$'PRE\\n%{\\r%}L2 %# ' }\n\
+                  add-zsh-hook precmd theme_precmd\n";
+        let Some((_, stderr)) = run_zsh("newline", rc, b":\n:\nexit\n") else {
+            return;
+        };
+
+        // The newline is intact, then the `A` mark, then the prompt.
+        assert!(
+            stderr.contains("PRE\n\r\x1b]133;A\x07L2 "),
+            "marks not after the prompt newline; stderr: {stderr:?}"
+        );
+        // Every marked prompt (all but the first) has it that way.
+        assert_eq!(
+            stderr.matches("PRE\n\r\x1b]133;A\x07").count(),
+            stderr.matches("\x1b]133;B").count(),
+            "stderr: {stderr:?}"
+        );
+    }
+
     /// A prompt ending in a lone `%` renders without it, marked or
     /// not; and the `C` mark comes before whatever other preexec
     /// hooks print, which see the clean prompt.
