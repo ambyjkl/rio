@@ -4,7 +4,7 @@ use crate::renderer::island::PROGRESS_BAR_TIMEOUT;
 use crate::renderer::utils::update_colors_based_on_theme;
 use crate::router::{routes::RoutePath, Router};
 use crate::scheduler::{Scheduler, TimerId, Topic};
-use crate::screen::touch::on_touch;
+use crate::screen::touch::{on_touch, TouchOutcome};
 use crate::watcher::configuration_file_updates;
 #[cfg(all(
     feature = "audio",
@@ -184,6 +184,39 @@ impl Application<'_> {
 
     fn inertia_timer(window_id: rio_backend::event::WindowId) -> TimerId {
         TimerId::new(Topic::ScrollInertia, u64::from(window_id) as usize)
+    }
+
+    /// Replay a tap as a pointer move and a left click, so that it does
+    /// everything a click does: focus tabs and splits, press the island,
+    /// grab the scrollbar, drag a divider, select.
+    fn replay_tap(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: rio_backend::event::WindowId,
+        position: rio_window::dpi::PhysicalPosition<f64>,
+    ) {
+        let id = WindowId::from(u64::from(window_id));
+        // SAFETY: the device id is only passed through, never inspected.
+        let device_id = unsafe { rio_window::event::DeviceId::dummy() };
+        self.window_event(
+            event_loop,
+            id,
+            WindowEvent::CursorMoved {
+                device_id,
+                position,
+            },
+        );
+        for state in [ElementState::Pressed, ElementState::Released] {
+            self.window_event(
+                event_loop,
+                id,
+                WindowEvent::MouseInput {
+                    device_id,
+                    state,
+                    button: MouseButton::Left,
+                },
+            );
+        }
     }
 
     /// Run the timer that steps a glide.
@@ -2896,8 +2929,14 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                 if inertia && touch.phase == TouchPhase::Started {
                     self.scheduler.unschedule(Self::inertia_timer(window_id));
                 }
-                if on_touch(route, touch, &mut self.router.clipboard, inertia) {
-                    Self::start_inertia(&mut self.scheduler, window_id);
+                match on_touch(route, touch, &mut self.router.clipboard, inertia) {
+                    TouchOutcome::None => (),
+                    TouchOutcome::Glide => {
+                        Self::start_inertia(&mut self.scheduler, window_id);
+                    }
+                    TouchOutcome::Tap(position) => {
+                        self.replay_tap(event_loop, window_id, position);
+                    }
                 }
             }
 
