@@ -82,16 +82,25 @@ impl TouchZoom {
     }
 }
 
+/// What the caller must do once a touch event has been handled.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TouchOutcome {
+    None,
+    /// A swipe lifted at speed: run the glide timer.
+    Glide,
+    /// A tap at this position: replay it as a left click.
+    Tap(rio_window::dpi::PhysicalPosition<f64>),
+}
+
 /// Handle a touch event. With `inertia`, a swipe that lifts at speed keeps
-/// scrolling; the return value says that a glide started and the caller
-/// must run its timer.
+/// scrolling.
 #[inline]
 pub fn on_touch(
     route: &mut Route,
     touch: Touch,
     clipboard: &mut rio_backend::clipboard::Clipboard,
     inertia: bool,
-) -> bool {
+) -> TouchOutcome {
     match touch.phase {
         TouchPhase::Started => {
             // A new touch grabs the content.
@@ -111,7 +120,7 @@ pub fn on_touch(
             on_touch_end(route, touch, clipboard, false);
         }
     }
-    false
+    TouchOutcome::None
 }
 
 #[inline]
@@ -236,37 +245,18 @@ fn on_touch_end(
     touch: Touch,
     clipboard: &mut rio_backend::clipboard::Clipboard,
     inertia: bool,
-) -> bool {
+) -> TouchOutcome {
     on_touch_motion(route, touch, clipboard, inertia);
-    let mut glide = false;
+    let mut outcome = TouchOutcome::None;
 
     let touch_purpose = route.window.screen.touch_purpose();
     match touch_purpose {
-        // Simulate LMB clicks.
+        // A tap is a click, which the caller replays through the mouse
+        // path: tabs, splits, the island and the scrollbar react to a
+        // press, not to anything this module can reach.
         TouchPurpose::Tap(start) => {
-            let start_location = start.location;
+            outcome = TouchOutcome::Tap(start.location);
             *touch_purpose = Default::default();
-
-            let layout = route.window.screen.sugarloaf.window_size();
-
-            let x = start_location.x.clamp(0.0, layout.width.into());
-            let y = start_location.y.clamp(0.0, layout.height.into());
-
-            route.window.screen.mouse.x = x;
-            route.window.screen.mouse.y = y;
-
-            let now = Instant::now();
-            route.window.screen.mouse.last_click_timestamp = now;
-            route.window.screen.mouse.last_click_button = MouseButton::Left;
-
-            route.window.screen.mouse.click_state = ClickState::Click;
-            route.window.screen.mouse.left_button_state = ElementState::Pressed;
-            route
-                .window
-                .screen
-                .on_left_click(route.window.screen.mouse_position(0), clipboard);
-            route.window.screen.mouse.click_state = ClickState::None;
-            route.window.screen.mouse.left_button_state = ElementState::Released;
             tracing::info!("tap end");
         }
         // Invalidate zoom once a finger was released.
@@ -294,11 +284,13 @@ fn on_touch_end(
         TouchPurpose::Scroll(_) => {
             *touch_purpose = Default::default();
             if inertia {
-                glide = route.window.screen.inertia_release(Instant::now());
+                if route.window.screen.inertia_release(Instant::now()) {
+                    outcome = TouchOutcome::Glide;
+                }
             }
             tracing::info!("scroll end");
         }
         TouchPurpose::None => (),
     }
-    glide
+    outcome
 }
