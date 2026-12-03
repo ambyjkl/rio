@@ -2,6 +2,8 @@
 
 ## 0.6.0 (unreleased)
 
+- **Wayland quake shortcut survives a portal or compositor-shell replace.** The shortcut session died with the portal (or its backend) and Rio never registered again, leaving a running Rio with a dead hotkey. It now notices the closed session or the restarted portal and re-registers with backoff.
+
 - **zsh integration: the Pure prompt no longer draws its path line twice.** The continuation marks were spliced into the `\n%{\r%}` that Pure searches for when it rebuilds the prompt, so it kept the old prompt and drew it again after its async redraw. The marks now go after that newline.
 
 - **A tap on a touchscreen is a left click.** It only started a selection in the current pane, so tapping a tab, a split, the island or the scrollbar did nothing. The tap is now replayed as a pointer move and a left click, and does all a click does.

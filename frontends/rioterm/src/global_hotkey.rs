@@ -226,6 +226,22 @@ async fn portal_or_stopped<F: std::future::Future>(
 }
 
 #[cfg(target_os = "linux")]
+const PORTAL_RETRY_MIN: std::time::Duration = std::time::Duration::from_secs(1);
+#[cfg(target_os = "linux")]
+const PORTAL_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+/// A session that lived this long was healthy: restart the backoff.
+#[cfg(target_os = "linux")]
+const PORTAL_RETRY_RESET: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[cfg(target_os = "linux")]
+enum PortalEnd {
+    /// Rio asked the worker to stop.
+    Stopped,
+    /// The session ended underneath us: register again.
+    Lost,
+}
+
+#[cfg(target_os = "linux")]
 struct PortalShortcut {
     id: String,
     preferred_trigger: String,
@@ -278,29 +294,63 @@ fn setup_wayland_portal(
             return;
         };
         runtime.block_on(async move {
-            let Some(connection) =
-                portal_or_stopped(&mut stopped, ashpd::zbus::Connection::session()).await
-            else {
-                return;
-            };
-            let connection = match connection {
-                Ok(connection) => connection,
-                Err(err) => {
-                    tracing::warn!("could not connect to Wayland shortcut portal: {err}");
+            // The portal, its backend or the session bus can restart (a
+            // compositor or shell replace does this) and the session dies
+            // with them without any activation ever arriving again. Start
+            // over with a fresh connection and session until stopped.
+            let mut backoff = PORTAL_RETRY_MIN;
+            loop {
+                let started = std::time::Instant::now();
+                let Some(connection) =
+                    portal_or_stopped(&mut stopped, ashpd::zbus::Connection::session())
+                        .await
+                else {
+                    return;
+                };
+                let result = match connection {
+                    Ok(connection) => {
+                        let result = run_portal_session(
+                            &connection,
+                            &mut stopped,
+                            &event_proxy,
+                            &shortcuts,
+                        )
+                        .await;
+                        // Explicitly disconnect on every exit, including partial
+                        // creation errors or failed Close. Do not rely on
+                        // proxy/runtime destruction.
+                        if let Err(err) = connection.close().await {
+                            tracing::warn!(
+                                "could not disconnect Wayland shortcut portal: {err}"
+                            );
+                        }
+                        result
+                    }
+                    Err(err) => Err(err.into()),
+                };
+                match result {
+                    Ok(PortalEnd::Stopped) => return,
+                    Ok(PortalEnd::Lost) => {
+                        tracing::warn!(
+                            "Wayland shortcut portal session lost; re-registering"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "Wayland global shortcut portal unavailable: {err}"
+                        );
+                    }
+                }
+                if started.elapsed() > PORTAL_RETRY_RESET {
+                    backoff = PORTAL_RETRY_MIN;
+                }
+                if portal_or_stopped(&mut stopped, tokio::time::sleep(backoff))
+                    .await
+                    .is_none()
+                {
                     return;
                 }
-            };
-            // Own the connection outside all cancellable portal operations.
-            let result =
-                run_portal_session(&connection, &mut stopped, &event_proxy, &shortcuts)
-                    .await;
-            // Explicitly disconnect on every exit, including partial creation
-            // errors or failed Close. Do not rely on proxy/runtime destruction.
-            if let Err(err) = connection.close().await {
-                tracing::warn!("could not disconnect Wayland shortcut portal: {err}");
-            }
-            if let Err(err) = result {
-                tracing::warn!("Wayland global shortcut portal unavailable: {err}");
+                backoff = (backoff * 2).min(PORTAL_RETRY_MAX);
             }
         });
         drop(runtime);
@@ -319,18 +369,18 @@ async fn run_portal_session(
     stopped: &mut futures::channel::oneshot::Receiver<()>,
     event_proxy: &EventProxy,
     shortcuts: &[PortalShortcut],
-) -> Result<(), ashpd::Error> {
+) -> Result<PortalEnd, ashpd::Error> {
     let Some(portal) = portal_or_stopped(
         stopped,
         GlobalShortcuts::with_connection(connection.clone()),
     )
     .await
     else {
-        return Ok(());
+        return Ok(PortalEnd::Stopped);
     };
     let portal = portal?;
     if !matches!(stopped.try_recv(), Ok(None)) {
-        return Ok(());
+        return Ok(PortalEnd::Stopped);
     }
     // Once issued, finish CreateSession even if cancelled. Otherwise a remote
     // session could exist without a local handle to explicitly close it.
@@ -347,7 +397,54 @@ async fn run_portal_session(
     if let Err(err) = session.close().await {
         tracing::warn!("could not close Wayland shortcut portal session: {err}");
     }
-    result.unwrap_or(Ok(()))
+    match result {
+        None => Ok(PortalEnd::Stopped),
+        Some(result) => result.map(|()| PortalEnd::Lost),
+    }
+}
+
+/// Resolves when the portal session can no longer deliver activations: the
+/// portal closed it, or the portal or its backend lost their bus name to a
+/// restart or replacement. Never resolves while everything is healthy.
+#[cfg(target_os = "linux")]
+async fn portal_session_lost(
+    connection: &ashpd::zbus::Connection,
+    session: &Session<GlobalShortcuts>,
+) {
+    use futures::StreamExt;
+
+    let closed = async {
+        match session.receive_closed().await {
+            Ok(mut closed) => {
+                closed.next().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    };
+    let owner_changed = async {
+        let Ok(dbus) = ashpd::zbus::fdo::DBusProxy::new(connection).await else {
+            return std::future::pending().await;
+        };
+        let Ok(mut changes) = dbus.receive_name_owner_changed().await else {
+            return std::future::pending().await;
+        };
+        while let Some(change) = changes.next().await {
+            let Ok(args) = change.args() else { continue };
+            let name = args.name().as_str();
+            // A first appearance (old owner none) is just a service being
+            // activated for us; a known owner leaving or changing is not.
+            if args.old_owner().is_some()
+                && (name == "org.freedesktop.portal.Desktop"
+                    || name.starts_with("org.freedesktop.impl.portal.desktop."))
+            {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        _ = closed => {}
+        _ = owner_changed => {}
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -408,7 +505,17 @@ async fn receive_portal_shortcuts(
             }
         }
     }
-    while let Some(event) = activated.next().await {
+    let lost = portal_session_lost(portal.connection(), session);
+    tokio::pin!(lost);
+    loop {
+        let event = tokio::select! {
+            biased;
+            _ = &mut lost => return Ok(()),
+            event = activated.next() => match event {
+                Some(event) => event,
+                None => return Ok(()),
+            },
+        };
         if !shortcuts
             .iter()
             .any(|shortcut| shortcut.id == event.shortcut_id())
