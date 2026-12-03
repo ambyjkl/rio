@@ -130,8 +130,22 @@ _rio_install_hooks() {
 
                 # Each further line of a multi-line prompt is a
                 # continuation; so is every PS2 line.
+                #
+                # A prompt that carries promptinit's `prompt_newline`
+                # (`\n%{\r%}`, as Pure does) is later rebuilt by the
+                # theme: it keeps what follows the last one and replaces
+                # what precedes it. The marks go after it, so that
+                # search still finds it and they survive the rebuild.
+                # Splicing a mark into the newline itself made Pure keep
+                # the whole old prompt and draw it a second time.
+                builtin local nl=$'\n%{\r%}' head=
+                if [[ $PS1 == *"$nl"* ]]; then
+                    builtin local rest=${PS1##*"$nl"}
+                    head=${PS1%"$rest"}
+                    PS1=$rest
+                fi
                 PS1=${PS1//$'\n'/$'\n'${_rio_mark_cont}}
-                PS1=${_rio_mark_a}${PS1}${_rio_mark_b}
+                PS1=${head}${_rio_mark_a}${PS1}${_rio_mark_b}
                 PS2=${_rio_mark_cont}${PS2}${_rio_mark_b}
                 _rio_marked_ps1=$PS1
                 _rio_marked_ps2=$PS2
