@@ -3,6 +3,7 @@
 ## 0.6.0 (unreleased)
 
 - **Wayland quake shortcut survives a portal or compositor-shell replace.** The shortcut session died with the portal (or its backend) and Rio never registered again, leaving a running Rio with a dead hotkey. It now notices the closed session or the restarted portal and re-registers with backoff.
+- **A Vulkan surface reported lost can recover without a display restart.** After `ERROR_SURFACE_LOST_KHR` or a failed swapchain recreation the renderer stayed disabled until the compositor connection was replaced, because a resize never retried (even though the docs said it would) and showing the quake window again reconfigures it at the same size. Resizes now retry the swapchain, and a lost surface no longer spins the redraw loop.
 
 - **zsh integration: the Pure prompt no longer draws its path line twice.** The continuation marks were spliced into the `\n%{\r%}` that Pure searches for when it rebuilds the prompt, so it kept the old prompt and drew it again after its async redraw. The marks now go after that newline.
 

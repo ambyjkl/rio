@@ -5152,7 +5152,13 @@ impl Screen<'_> {
                 // A dropped frame (no drawable, e.g. right after wake)
                 // already consumed this frame's damage; without a retry
                 // the content is lost until unrelated PTY traffic.
-                if self.sugarloaf.take_frame_dropped() {
+                // A lost surface is not retried from here: nothing arms a
+                // frame callback, so that would spin. The next resize or
+                // configure (e.g. showing the quake window again) rebuilds
+                // the swapchain and repaints.
+                if self.sugarloaf.take_frame_dropped()
+                    && !self.sugarloaf.is_surface_lost()
+                {
                     self.mark_dirty();
                     self.context_manager.request_render();
                 }

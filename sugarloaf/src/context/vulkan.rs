@@ -360,10 +360,21 @@ impl VulkanContext {
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
-        if width == 0
-            || height == 0
-            || (self.size.width == width as f32 && self.size.height == height as f32)
-        {
+        if width == 0 || height == 0 {
+            return;
+        }
+        // A lost surface only recovers through a new swapchain. Every
+        // resize (even to the current size: a layer-shell surface is
+        // reconfigured with the same size each time it is shown again) is
+        // a retry opportunity, otherwise one failed recreation would leave
+        // the window blank until the display connection is replaced.
+        if self.surface_lost && !self.detached {
+            self.size.width = width as f32;
+            self.size.height = height as f32;
+            self.needs_recreate = true;
+            return;
+        }
+        if self.size.width == width as f32 && self.size.height == height as f32 {
             return;
         }
         self.size.width = width as f32;
@@ -650,7 +661,7 @@ impl VulkanContext {
     pub fn acquire_frame(&mut self) -> Option<VulkanFrame> {
         // Detached or lost: never touch the swapchain / platform
         // connection (it may belong to a dead display).
-        if self.detached || self.surface_lost {
+        if self.detached || (self.surface_lost && !self.needs_recreate) {
             return None;
         }
 
