@@ -2026,6 +2026,9 @@ impl UnownedWindow {
     }
 
     #[inline]
+    pub fn cancel_pre_present_notify(&self) {}
+
+    #[inline]
     pub fn raw_window_handle_raw_window_handle(
         &self,
     ) -> Result<raw_window_handle::RawWindowHandle, raw_window_handle::HandleError> {

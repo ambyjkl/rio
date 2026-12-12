@@ -284,6 +284,16 @@ impl WindowState {
         self.frame_callback_state = FrameCallbackState::None;
     }
 
+    /// Forget a requested frame callback whose frame was never committed.
+    /// The compositor only delivers it after the next commit, which would
+    /// never come while redraws wait for it. The request stays queued on the
+    /// surface; a callback that arrives later is harmless.
+    pub fn cancel_frame_callback(&mut self) {
+        if self.frame_callback_state == FrameCallbackState::Requested {
+            self.frame_callback_state = FrameCallbackState::None;
+        }
+    }
+
     /// Request a frame callback if we don't have one for this window in flight.
     pub fn request_frame_callback(&mut self) {
         let surface = self.window.wl_surface();

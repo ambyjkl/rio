@@ -443,6 +443,15 @@ impl Window {
     }
 
     #[inline]
+    pub fn cancel_pre_present_notify(&self) {
+        if self.is_lost() {
+            return;
+        }
+
+        self.window_state.lock().unwrap().cancel_frame_callback();
+    }
+
+    #[inline]
     pub fn outer_size(&self) -> PhysicalSize<u32> {
         let window_state = self.window_state.lock().unwrap();
         let scale_factor = window_state.scale_factor();

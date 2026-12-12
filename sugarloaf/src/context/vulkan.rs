@@ -745,7 +745,12 @@ impl VulkanContext {
     }
 
     /// End the command buffer, submit, present, advance frame index.
-    pub fn present_frame(&mut self, frame: VulkanFrame) {
+    ///
+    /// Returns `false` when the presentation was rejected (out of date or
+    /// lost surface): nothing reached the window system, so the caller must
+    /// not wait for a frame callback or any other consequence of a commit.
+    pub fn present_frame(&mut self, frame: VulkanFrame) -> bool {
+        let mut presented = true;
         let sync = &self.frames[frame.slot];
         unsafe {
             self.shared
@@ -781,17 +786,21 @@ impl VulkanContext {
                     }
                 }
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                    tracing::debug!("queue_present: swapchain out of date");
                     self.needs_recreate = true;
+                    presented = false;
                 }
                 Err(vk::Result::ERROR_SURFACE_LOST_KHR) => {
                     tracing::warn!("queue_present: surface lost");
                     self.surface_lost = true;
+                    presented = false;
                 }
                 Err(e) => panic!("queue_present failed: {e:?}"),
             }
         }
 
         self.frame_index = (self.frame_index + 1) % FRAMES_IN_FLIGHT;
+        presented
     }
 
     /// Expose the underlying device so the renderer can record commands.

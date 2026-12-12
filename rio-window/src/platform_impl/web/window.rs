@@ -152,6 +152,9 @@ impl Inner {
 
     pub fn pre_present_notify(&self) {}
 
+    #[inline]
+    pub fn cancel_pre_present_notify(&self) {}
+
     pub fn outer_position(&self) -> Result<PhysicalPosition<i32>, NotSupportedError> {
         Ok(self
             .canvas

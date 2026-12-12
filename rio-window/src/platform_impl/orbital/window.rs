@@ -199,6 +199,9 @@ impl Window {
     pub fn pre_present_notify(&self) {}
 
     #[inline]
+    pub fn cancel_pre_present_notify(&self) {}
+
+    #[inline]
     pub fn reset_dead_keys(&self) {
         // TODO?
     }

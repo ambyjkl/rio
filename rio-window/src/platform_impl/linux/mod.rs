@@ -581,6 +581,11 @@ impl Window {
     }
 
     #[inline]
+    pub fn cancel_pre_present_notify(&self) {
+        x11_or_wayland!(match self; Window(w) => w.cancel_pre_present_notify())
+    }
+
+    #[inline]
     pub fn current_monitor(&self) -> Option<MonitorHandle> {
         Some(
             x11_or_wayland!(match self; Window(w) => w.current_monitor()?; as MonitorHandle),
@@ -971,7 +976,9 @@ impl ActiveEventLoop {
             #[cfg(x11_platform)]
             Self::X(conn) => OwnedDisplayHandle::X(conn.x_connection().clone()),
             #[cfg(wayland_platform)]
-            Self::Wayland(conn) => OwnedDisplayHandle::Wayland(conn.connection().cloned()),
+            Self::Wayland(conn) => {
+                OwnedDisplayHandle::Wayland(conn.connection().cloned())
+            }
         }
     }
 

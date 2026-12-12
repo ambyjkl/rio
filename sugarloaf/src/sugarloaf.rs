@@ -1272,7 +1272,11 @@ impl Sugarloaf<'_> {
         vkr::cmd_release_image_to_present(&device, cmd, frame.image);
 
         pre_present();
-        ctx.present_frame(frame);
+        if !ctx.present_frame(frame) {
+            // Nothing was committed: the caller must undo what
+            // `pre_present` armed and retry.
+            self.renderer.frame_dropped = true;
+        }
 
         self.reset();
     }

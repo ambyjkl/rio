@@ -656,6 +656,24 @@ impl Window {
         self.window.maybe_queue_on_main(|w| w.pre_present_notify());
     }
 
+    /// Undo [`Window::pre_present_notify`] for a frame that was never
+    /// committed (e.g. the swapchain was out of date and the presentation
+    /// failed).
+    ///
+    /// ## Platform-specific
+    ///
+    /// **Wayland:** - a frame callback is only delivered after a surface commit.
+    /// Throttling [`WindowEvent::RedrawRequested`] on a callback that has no
+    /// commit to deliver it would stall redraws until something else commits.
+    /// This forgets that pending callback so redraws are allowed again.
+    ///
+    /// [`WindowEvent::RedrawRequested`]: crate::event::WindowEvent::RedrawRequested
+    #[inline]
+    pub fn cancel_pre_present_notify(&self) {
+        self.window
+            .maybe_queue_on_main(|w| w.cancel_pre_present_notify());
+    }
+
     /// Reset the dead key state of the keyboard.
     ///
     /// This is useful when a dead key is bound to trigger an action. Then

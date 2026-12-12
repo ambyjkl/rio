@@ -1254,6 +1254,9 @@ impl WindowDelegate {
     #[inline]
     pub fn pre_present_notify(&self) {}
 
+    #[inline]
+    pub fn cancel_pre_present_notify(&self) {}
+
     /// Record an input event for rate-gated post-input presentation.
     ///
     /// Only sustained high-rate input (≥ 60 events/sec over 100 ms)
