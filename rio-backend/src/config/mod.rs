@@ -176,6 +176,11 @@ pub struct Config {
     /// with no user setup.
     #[serde(default = "default_bool_true", rename = "shell-integration")]
     pub shell_integration: bool,
+    /// Keep the programs in Rio's terminals running when Rio ends
+    /// without having been told to quit, for the next one to take over.
+    /// Linux only.
+    #[serde(default = "default_bool_true", rename = "persistent-sessions")]
+    pub persistent_sessions: bool,
     #[serde(default = "Keyboard::default")]
     pub keyboard: Keyboard,
     #[serde(default = "Title::default")]
@@ -771,6 +776,7 @@ impl Default for Config {
             theme: String::default(),
             use_fork: default_use_fork(),
             shell_integration: true,
+            persistent_sessions: true,
             window: Window::default(),
             working_dir: default_working_dir(),
             ignore_selection_fg_color: false,

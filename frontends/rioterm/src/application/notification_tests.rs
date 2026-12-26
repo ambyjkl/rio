@@ -223,6 +223,7 @@ fn notification_click_focuses_originating_terminal() {
                         self.app.event_proxy.clone(),
                         &self.app.config,
                         event_loop.available_monitors().next(),
+                        None,
                     );
                     let id = self.app.router.quake_window_id.unwrap();
                     let window = &self.app.router.routes[&id].window.winit_window;

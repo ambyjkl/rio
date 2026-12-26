@@ -125,6 +125,13 @@ fn resolve_working_dir(path: &str) -> Option<String> {
 }
 
 impl Overrides {
+    /// Whether Rio was started for something in particular, rather than
+    /// to go on where it was left.
+    #[cfg(target_os = "linux")]
+    pub fn open_something(&self) -> bool {
+        self.shell.is_some() || self.working_dir.is_some()
+    }
+
     /// Applies the platform blocks, then the launch flags, to a freshly
     /// loaded config.
     pub fn apply(&self, config: &mut rio_backend::config::Config) {

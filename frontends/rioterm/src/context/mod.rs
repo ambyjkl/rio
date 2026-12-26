@@ -25,6 +25,8 @@ use rio_backend::crosswords::{Crosswords, MIN_COLUMNS, MIN_LINES};
 use rio_backend::error::{RioError, RioErrorLevel, RioErrorType};
 use rio_backend::event::EventListener;
 use rio_backend::event::WindowId;
+#[cfg(target_os = "linux")]
+use rio_backend::event::WindowSize;
 use rio_backend::selection::SelectionRange;
 use rio_backend::sugarloaf::{font::SugarloafFont, Rect, SugarloafErrors};
 use std::error::Error;
@@ -87,6 +89,10 @@ pub struct Context<T: EventListener> {
     pub spawned_program: String,
     /// The command exited and the pane is held open until a key press.
     pub exited: bool,
+    /// The session its command runs in, if it outlives Rio. Dropped
+    /// after the hangup above, and ends the command.
+    #[cfg(target_os = "linux")]
+    pub session: Option<crate::sessions::Session>,
     _io_thread: Option<JoinHandle<(Machine<teletypewriter::Pty, T>, performer::State)>>,
 }
 
@@ -222,6 +228,31 @@ fn spawned_program_name(config: &ContextManagerConfig) -> String {
         .unwrap_or(program)
 }
 
+/// A terminal set up from the configuration.
+fn configured_terminal<U: EventListener>(
+    listener: U,
+    window_id: WindowId,
+    route_id: usize,
+    dimension: ContextDimension,
+    config: &ContextManagerConfig,
+) -> Crosswords<U> {
+    let mut terminal = Crosswords::new(
+        dimension,
+        config.cursor_shape,
+        listener,
+        window_id,
+        route_id,
+        config.scrollback_history_limit,
+    );
+    terminal.set_grapheme_clustering(config.grapheme_clustering);
+    terminal.set_default_colors(config.colors);
+    // The application answers `q;grapheme=` by shaping the cluster
+    // with the grid rasterizer (`GlyphProtocolGraphemeQuery`).
+    terminal.set_glyph_grapheme_query(true);
+    terminal.set_default_cursor_style(config.cursor_shape, config.cursor_blinking);
+    terminal
+}
+
 pub fn create_dead_context<T: rio_backend::event::EventListener>(
     event_proxy: T,
     window_id: WindowId,
@@ -259,6 +290,8 @@ pub fn create_dead_context<T: rio_backend::event::EventListener>(
         title_dirty: false,
         spawned_program: String::new(),
         exited: false,
+        #[cfg(target_os = "linux")]
+        session: None,
         _io_thread: None,
     }
 }
@@ -340,22 +373,14 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
         #[cfg(not(target_os = "windows"))]
         let initial_winsize = crate::renderer::utils::terminal_dimensions(&dimension);
 
-        let mut terminal = Crosswords::new(
-            dimension,
-            config.cursor_shape,
+        #[allow(unused_mut)]
+        let mut terminal = configured_terminal(
             event_proxy.clone(),
             window_id,
             route_id,
-            config.scrollback_history_limit,
+            dimension,
+            config,
         );
-        terminal.set_grapheme_clustering(config.grapheme_clustering);
-        terminal.set_default_colors(config.colors);
-        // The application answers `q;grapheme=` by shaping the cluster
-        // with the grid rasterizer (`GlyphProtocolGraphemeQuery`).
-        terminal.set_glyph_grapheme_query(true);
-        terminal.set_default_cursor_style(config.cursor_shape, config.cursor_blinking);
-        let terminal: Arc<TerminalLock<Crosswords<T>>> =
-            Arc::new(TerminalLock::new(terminal));
 
         let integration = if config.shell_integration {
             crate::shell_integration::prepare(
@@ -372,6 +397,39 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
                 config.shell.args.as_slice(),
             ),
         };
+
+        #[cfg(target_os = "linux")]
+        if let Some(client) = crate::sessions::client() {
+            let command = teletypewriter::ChildCommand::new(
+                shell_program,
+                shell_args.to_vec(),
+                &config.working_dir,
+                (!integration.env.is_empty()).then(|| integration.env.clone()),
+            );
+            let WindowSize { width, height, .. } = initial_winsize;
+            match client.spawn(command, cols, rows, width, height) {
+                Ok(started) => {
+                    terminal.set_journal(Some(started.journal));
+                    terminal.record_resize(&dimension);
+                    let mut context = Self::context_over(
+                        started.pty,
+                        terminal,
+                        None,
+                        event_proxy,
+                        window_id,
+                        route_id,
+                        rich_text_id,
+                        dimension,
+                        config,
+                    )?;
+                    context.session = Some(started.session);
+                    return Ok(context);
+                }
+                Err(err) => {
+                    tracing::error!("this terminal won't survive Rio: {err}")
+                }
+            }
+        }
 
         let pty;
         #[cfg(not(target_os = "windows"))]
@@ -415,13 +473,6 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
             };
         }
 
-        #[cfg(not(target_os = "windows"))]
-        let main_fd = pty.child.id.clone();
-        #[cfg(not(target_os = "windows"))]
-        let shell_pid = *pty.child.pid.clone() as u32;
-        #[cfg(not(target_os = "windows"))]
-        let child_terminator = pty.child.terminator();
-
         #[cfg(target_os = "windows")]
         {
             pty = match create_pty(
@@ -440,13 +491,113 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
             }
         }
 
-        let machine = Machine::new(
+        Self::context_over(
+            pty,
+            terminal,
+            None,
+            event_proxy,
+            window_id,
+            route_id,
+            rich_text_id,
+            dimension,
+            config,
+        )
+    }
+
+    /// Go on with a session of a Rio that is gone. The terminal keeps the
+    /// size it had there until the grid lays it out.
+    #[cfg(target_os = "linux")]
+    fn attach_context(
+        event_proxy: T,
+        window_id: WindowId,
+        dimension: ContextDimension,
+        config: &ContextManagerConfig,
+        session: u64,
+    ) -> Result<Context<T>, Box<dyn Error>> {
+        use rio_backend::crosswords::snapshot::{record, restore, RestoreListener};
+
+        let client = crate::sessions::client().ok_or("no session holder")?;
+        let started = client.attach(session)?;
+        let saved = started.saved;
+        let route_id = next_route_id();
+        let terminal = configured_terminal(
+            RestoreListener::default(),
+            window_id,
+            route_id,
+            dimension,
+            config,
+        );
+        let restored = restore(
+            terminal,
+            saved.snapshot.as_deref(),
+            &saved.journal,
+            event_proxy.clone(),
+        );
+        let mut terminal = restored.terminal;
+        terminal.set_journal(Some(started.journal));
+        terminal.record(record::ATTACHED, &[]);
+        // The route is there by the time they are handled.
+        for event in restored.events {
+            event_proxy.send_event(event, window_id);
+        }
+        let context = Self::context_over(
+            started.pty,
+            terminal,
+            Some(restored.parser),
+            event_proxy,
+            window_id,
+            route_id,
+            next_rich_text_id(),
+            dimension,
+            config,
+        );
+        match context {
+            Ok(mut context) => {
+                context.session = Some(started.session);
+                Ok(context)
+            }
+            Err(err) => {
+                started.session.leave();
+                Err(err)
+            }
+        }
+    }
+
+    /// The context of a terminal whose command runs on `pty`.
+    #[allow(clippy::too_many_arguments)]
+    fn context_over(
+        pty: teletypewriter::Pty,
+        terminal: Crosswords<T>,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] parser: Option<
+            performer::handler::Processor,
+        >,
+        event_proxy: T,
+        window_id: WindowId,
+        route_id: usize,
+        rich_text_id: usize,
+        dimension: ContextDimension,
+        config: &ContextManagerConfig,
+    ) -> Result<Context<T>, Box<dyn Error>> {
+        #[cfg(not(target_os = "windows"))]
+        let main_fd = pty.child.id.clone();
+        #[cfg(not(target_os = "windows"))]
+        let shell_pid = *pty.child.pid.clone() as u32;
+        #[cfg(not(target_os = "windows"))]
+        let child_terminator = pty.child.terminator();
+
+        let terminal = Arc::new(TerminalLock::new(terminal));
+        #[allow(unused_mut)]
+        let mut machine = Machine::new(
             Arc::clone(&terminal),
             pty,
             event_proxy.clone(),
             window_id,
             route_id,
         )?;
+        #[cfg(target_os = "linux")]
+        if let Some(parser) = parser {
+            machine.resume(parser);
+        }
         let channel = machine.channel();
         let io_thread = if config.spawn_performer {
             Some(machine.spawn())
@@ -475,12 +626,99 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
             title_dirty: false,
             spawned_program: spawned_program_name(config),
             exited: false,
+            #[cfg(target_os = "linux")]
+            session: None,
             _io_thread: io_thread,
         };
         context.title = ContextTitle {
             content: update_title(&config.title.content, &context, None),
         };
         Ok(context)
+    }
+
+    /// The tabs of a Rio that is gone, or `None` if none of their
+    /// sessions is there anymore.
+    #[cfg(target_os = "linux")]
+    pub fn restore(
+        window: crate::sessions::layout::Window,
+        event_proxy: T,
+        window_id: WindowId,
+        config: ContextManagerConfig,
+        size: ContextDimension,
+        scaled_margin: Margin,
+        metrics: &impl crate::layout::CellMetricsSource,
+    ) -> Option<Self> {
+        let open = |session, font_size: Option<f32>| {
+            let mut dimension = size;
+            if let Some(font_size) = font_size {
+                dimension.update_font_size(font_size);
+                let scale = dimension.dimension.scale;
+                let (text, cell) =
+                    metrics.cell_metrics(font_size, dimension.line_height, scale);
+                dimension.update_dimensions(text, cell);
+            }
+            Self::attach_context(
+                event_proxy.clone(),
+                window_id,
+                dimension,
+                &config,
+                session,
+            )
+            .inspect_err(|err| tracing::error!("could not restore a terminal: {err}"))
+            .ok()
+        };
+        let mut contexts = SmallVec::new();
+        let mut current_index = 0;
+        for (index, tab) in window.tabs.into_iter().enumerate() {
+            let grid = ContextGrid::restored(
+                tab,
+                open,
+                scaled_margin,
+                config.split_color,
+                config.split_active_color,
+                config.panel,
+            );
+            if let Some(grid) = grid {
+                if index <= window.active_tab {
+                    current_index = contexts.len();
+                }
+                contexts.push(grid);
+            }
+        }
+        if contexts.is_empty() {
+            return None;
+        }
+        let mut manager = ContextManager {
+            current_index,
+            current_route: 0,
+            window_focused: false,
+            focused_route: None,
+            border_drag: None,
+            contexts,
+            capacity: DEFAULT_CONTEXT_CAPACITY,
+            event_proxy,
+            window_id,
+            config,
+        };
+        manager.sync_current_route();
+        manager.sync_window_title();
+        Some(manager)
+    }
+
+    /// The tabs as the next Rio is to restore them, and the active one.
+    #[cfg(target_os = "linux")]
+    pub fn saved_tabs(&self) -> (Vec<crate::sessions::layout::Tab>, usize) {
+        let mut active = 0;
+        let mut tabs = Vec::new();
+        for (index, grid) in self.contexts.iter().enumerate() {
+            if let Some(tab) = grid.saved() {
+                if index <= self.current_index {
+                    active = tabs.len();
+                }
+                tabs.push(tab);
+            }
+        }
+        (tabs, active)
     }
 
     #[inline]

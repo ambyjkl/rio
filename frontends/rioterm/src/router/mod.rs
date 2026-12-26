@@ -674,6 +674,7 @@ impl Router<'_> {
             None,
             false,
             None,
+            None,
         );
         let id: WindowId = window.winit_window.id().into();
         let route = Route::new(Assistant::new(), RoutePath::Terminal, window);
@@ -719,6 +720,7 @@ impl Router<'_> {
         config: &'a rio_backend::config::Config,
         open_url: Option<String>,
         app_id: Option<&str>,
+        restored: Option<crate::sessions::layout::Window>,
     ) {
         let tab_id = if config.navigation.is_native() {
             let id = self.current_tab_id;
@@ -739,6 +741,7 @@ impl Router<'_> {
             app_id,
             false,
             None,
+            restored,
         );
         let id: WindowId = window.winit_window.id().into();
 
@@ -766,6 +769,7 @@ impl Router<'_> {
         event_proxy: EventProxy,
         config: &'a rio_backend::config::Config,
         monitor: Option<rio_window::monitor::MonitorHandle>,
+        restored: Option<crate::sessions::layout::Window>,
     ) {
         let window = RouteWindow::from_target(
             event_loop,
@@ -778,6 +782,7 @@ impl Router<'_> {
             None,
             true,
             monitor,
+            restored,
         );
         let id: WindowId = window.winit_window.id().into();
         self.routes.insert(
@@ -812,6 +817,7 @@ impl Router<'_> {
             open_url,
             None,
             false,
+            None,
             None,
         );
         self.routes.insert(
@@ -1001,6 +1007,31 @@ impl<'a> RouteWindow<'a> {
         Ok(id)
     }
 
+    /// What the next Rio is to restore the window from.
+    #[cfg(target_os = "linux")]
+    pub fn saved(&self) -> Option<crate::sessions::layout::Window> {
+        let (tabs, active_tab) = self.screen.context_manager.saved_tabs();
+        if tabs.is_empty() {
+            return None;
+        }
+        let quake = self.is_quake();
+        let window = &self.winit_window;
+        let sugarloaf = &self.screen.sugarloaf;
+        let scale = sugarloaf.scale_factor() as f64;
+        let size = sugarloaf.window_size();
+        Some(crate::sessions::layout::Window {
+            // The quake window's comes from the configuration.
+            size: (!quake)
+                .then(|| (size.width as f64 / scale, size.height as f64 / scale)),
+            maximized: window.is_maximized(),
+            fullscreen: window.fullscreen().is_some(),
+            quake,
+            hidden: quake && window.is_visible() == Some(false),
+            active_tab,
+            tabs,
+        })
+    }
+
     pub fn configure_window(&mut self, config: &rio_backend::config::Config) {
         configure_window(&self.winit_window, config);
     }
@@ -1095,7 +1126,10 @@ impl<'a> RouteWindow<'a> {
         app_id: Option<&str>,
         quake: bool,
         quake_monitor: Option<rio_window::monitor::MonitorHandle>,
+        restored: Option<crate::sessions::layout::Window>,
     ) -> RouteWindow<'a> {
+        let sized =
+            !quake && restored.as_ref().is_none_or(|window| window.size.is_none());
         let spec = WindowSpec {
             name: window_name.to_string(),
             tab_id: tab_id.map(str::to_string),
@@ -1108,7 +1142,20 @@ impl<'a> RouteWindow<'a> {
             &spec,
             window_name,
             quake_monitor.as_ref(),
-            None,
+            Some(&|mut builder: rio_window::window::WindowAttributes| {
+                let Some(window) = restored.as_ref().filter(|_| !quake) else {
+                    return builder;
+                };
+                if let Some((width, height)) = window.size {
+                    let size = rio_window::dpi::LogicalSize::new(width, height);
+                    builder = builder.with_inner_size(size);
+                }
+                let fullscreen =
+                    window.fullscreen.then_some(Fullscreen::Borderless(None));
+                builder
+                    .with_maximized(window.maximized)
+                    .with_fullscreen(fullscreen)
+            }),
         )
         .unwrap();
 
@@ -1118,13 +1165,14 @@ impl<'a> RouteWindow<'a> {
             raw_window_handle: winit_window.window_handle().unwrap().into(),
             raw_display_handle: winit_window.display_handle().unwrap().into(),
             window_id: winit_window.id(),
+            restored,
         };
 
         let mut screen =
             Screen::new(properties, config, event_proxy, font_library, open_url)
                 .expect("Screen not created");
 
-        if !quake && (config.window.columns.is_some() || config.window.rows.is_some()) {
+        if sized && (config.window.columns.is_some() || config.window.rows.is_some()) {
             let (physical_width, physical_height) = compute_window_size_from_grid(
                 config.window.columns,
                 config.window.rows,

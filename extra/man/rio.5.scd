@@ -36,6 +36,12 @@ On Windows, the config file will be looked for in:
 
 	Default: _true_
 
+*persistent-sessions* = _true_ | _false_
+
+	Keep the programs in Rio's terminals running when Rio crashes, is killed or is terminated by a signal. The next Rio started without a command or a working directory restores them, with their windows, tabs, splits and scrollback. Closing a pane, tab or window, or quitting, still ends what runs in it. Linux only.
+
+	Default: _true_
+
 *hold* = _true_ | _false_
 
 	Keep a pane open after its command exits, until a key is pressed.

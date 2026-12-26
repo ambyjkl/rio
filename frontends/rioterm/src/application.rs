@@ -61,6 +61,12 @@ pub struct Application<'a> {
     /// Failed window re-creations so far and when to try again.
     restore_attempts: u32,
     restore_retry_at: Option<Instant>,
+    /// The layout the session holder has.
+    #[cfg(target_os = "linux")]
+    saved_layout: crate::sessions::layout::Layout,
+    /// When restored sessions have proven not to crash Rio.
+    #[cfg(target_os = "linux")]
+    settled_at: Option<Instant>,
     /// Frontmost app when the quake window was shown, re-activated
     /// when it hides so focus returns where the user was.
     #[cfg(target_os = "macos")]
@@ -146,6 +152,10 @@ impl Application<'_> {
             pending_new_windows: 0,
             restore_attempts: 0,
             restore_retry_at: None,
+            #[cfg(target_os = "linux")]
+            saved_layout: Default::default(),
+            #[cfg(target_os = "linux")]
+            settled_at: None,
             #[cfg(target_os = "macos")]
             quake_previous_app: None,
         }
@@ -496,6 +506,11 @@ fn title_tracks_size(config: &rio_backend::config::Config) -> bool {
 /// every program running in the orphaned routes.
 const RESTORE_RETRY_DELAY: Duration = Duration::from_secs(1);
 
+/// How long Rio has to live with restored sessions before they count as
+/// restored. Until then dying makes the next one leave more out of them.
+#[cfg(target_os = "linux")]
+const SETTLE_TIME: Duration = Duration::from_secs(2);
+
 impl Application<'_> {
     /// Exit when the last window is gone, unless that is only because the
     /// display connection is lost (the routes are then still around).
@@ -578,6 +593,85 @@ impl Application<'_> {
         self.restore_retry_at = None;
     }
 
+    /// Open the windows of a Rio that is gone. Whether there now is one
+    /// besides the quake window.
+    #[cfg(target_os = "linux")]
+    fn restore_sessions(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        let Some(client) = crate::sessions::client() else {
+            return false;
+        };
+        if self.overrides.open_something() {
+            return false;
+        }
+        let (layouts, sessions) = match client.claim() {
+            Ok(claimed) => claimed,
+            Err(err) => {
+                tracing::error!("could not look for sessions to restore: {err}");
+                return false;
+            }
+        };
+        if sessions.is_empty() {
+            return false;
+        }
+        tracing::info!("restoring {} session(s)", sessions.len());
+        self.settled_at = Some(Instant::now() + SETTLE_TIME);
+        let mut opened = false;
+        for mut window in crate::sessions::layout::windows(layouts, &sessions) {
+            if window.quake && self.router.quake_window_id.is_none() {
+                let hidden = window.hidden;
+                let monitor = self.quake_monitor(event_loop, None);
+                self.router.create_quake_window(
+                    event_loop,
+                    self.event_proxy.clone(),
+                    &self.config,
+                    monitor,
+                    Some(window),
+                );
+                if let Some(id) = self.router.quake_window_id.filter(|_| !hidden) {
+                    self.show_quake_window(id, event_loop, None, None);
+                }
+                continue;
+            }
+            window.quake = false;
+            self.router.create_window(
+                event_loop,
+                self.event_proxy.clone(),
+                &self.config,
+                None,
+                self.app_id.as_deref(),
+                Some(window),
+            );
+            opened = true;
+        }
+        opened
+    }
+
+    /// Tell the session holder about a changed layout. Returns when to
+    /// call again at the latest.
+    #[cfg(target_os = "linux")]
+    fn save_layout(&mut self) -> Option<Instant> {
+        let client = crate::sessions::client()?;
+        // Windows without a display don't say what they looked like.
+        if self.display_lost || self.restore_retry_at.is_some() {
+            return None;
+        }
+        if self.settled_at.is_some_and(|at| at > Instant::now()) {
+            return self.settled_at;
+        }
+        self.settled_at = None;
+        let mut routes: Vec<_> = self.router.routes.iter().collect();
+        routes.sort_by_key(|(id, _)| u64::from(**id));
+        let windows = routes.iter().filter_map(|(_, route)| route.window.saved());
+        let layout = crate::sessions::layout::Layout {
+            windows: windows.collect(),
+        };
+        if layout != self.saved_layout {
+            client.set_layout(&layout);
+            self.saved_layout = layout;
+        }
+        None
+    }
+
     /// Create the windows requested while the display was lost.
     fn create_pending_windows(&mut self, event_loop: &ActiveEventLoop) {
         for _ in 0..std::mem::take(&mut self.pending_new_windows) {
@@ -587,6 +681,7 @@ impl Application<'_> {
                 &self.config,
                 None,
                 self.app_id.as_deref(),
+                None,
             );
         }
     }
@@ -795,6 +890,7 @@ impl Application<'_> {
                 self.event_proxy.clone(),
                 &self.config,
                 monitor,
+                None,
             );
             if let Some(id) = self.router.quake_window_id {
                 self.show_quake_window(
@@ -933,13 +1029,20 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
             return;
         }
 
-        self.router.create_window(
-            event_loop,
-            self.event_proxy.clone(),
-            &self.config,
-            None,
-            self.app_id.as_deref(),
-        );
+        #[cfg(target_os = "linux")]
+        let restored = cause == StartCause::Init && self.restore_sessions(event_loop);
+        #[cfg(not(target_os = "linux"))]
+        let restored = false;
+        if !restored {
+            self.router.create_window(
+                event_loop,
+                self.event_proxy.clone(),
+                &self.config,
+                None,
+                self.app_id.as_deref(),
+                None,
+            );
+        }
 
         if cause == StartCause::Init {
             self.setup_quake_hotkey();
@@ -1694,6 +1797,7 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                     &self.config,
                     None,
                     self.app_id.as_deref(),
+                    None,
                 );
             }
             RioEventType::Rio(RioEvent::ToggleQuake) => {
@@ -1869,6 +1973,7 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                     config,
                     Some(url),
                     self.app_id.as_deref(),
+                    None,
                 );
             }
             return;
@@ -3175,10 +3280,12 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
         }
 
         let next_timer = self.scheduler.update();
-        let next_wake = match (next_timer, self.restore_retry_at) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        #[cfg(target_os = "linux")]
+        let layout_at = self.save_layout();
+        #[cfg(not(target_os = "linux"))]
+        let layout_at = None;
+        let wakes = [next_timer, self.restore_retry_at, layout_at];
+        let next_wake = wakes.into_iter().flatten().min();
         let control_flow = match next_wake {
             Some(instant) => ControlFlow::WaitUntil(instant),
             None => ControlFlow::Wait,

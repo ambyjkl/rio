@@ -184,6 +184,11 @@ impl Parser {
         &self.intermediates[..self.intermediate_idx]
     }
 
+    /// Whether the bytes so far ended between sequences.
+    pub fn is_idle(&self) -> bool {
+        matches!(self.state, State::Ground) && self.partial_utf8_len == 0
+    }
+
     /// Advance the parser state.
     ///
     /// Requires a [`Perform`] implementation to handle the triggered actions.

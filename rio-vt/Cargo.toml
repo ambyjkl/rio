@@ -30,6 +30,7 @@ regex-automata = "0.4.18"
 cursor-icon = { version = "1.1.0", default-features = false }
 smallvec = { workspace = true }
 flate2 = { workspace = true }
+serde_json = { version = "1.0.154", optional = true }
 
 # Native-only: SIMD UTF-8/base64 (scalar fallbacks on wasm), the PTY stack,
 # and the system clipboard.
@@ -61,6 +62,9 @@ windows-sys = { version = "0.61.2", features = ["Win32_System_Memory", "Win32_Fo
 default = ["pty"]
 # The PTY event loop (`performer::Machine`). VT-only embedders turn this off.
 pty = ["dep:corcovado", "dep:teletypewriter"]
+# Terminal snapshots and journals, for frontends that restore their
+# terminals after a restart.
+sessions = ["pty", "dep:serde_json"]
 # Expose the app-level `RioErrorType::FontsNotFound` variant (needs a
 # sugarloaf font type). Enabled by rio-backend's own `renderer` feature.
 renderer = ["dep:sugarloaf"]

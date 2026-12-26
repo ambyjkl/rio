@@ -263,6 +263,14 @@ impl Child {
         }
     }
 
+    /// A pty whose child belongs to another process: `pid` is known but
+    /// never signaled or reaped.
+    pub(super) fn held(fd: libc::c_int, pid: libc::pid_t, ptsname: String) -> Self {
+        let mut child = Self::detached(fd, ptsname);
+        child.pid = Arc::new(pid);
+        child
+    }
+
     pub fn terminator(&self) -> ChildTerminator {
         ChildTerminator(self.lifecycle.clone())
     }

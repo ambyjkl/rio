@@ -263,6 +263,13 @@ impl Square {
         self.0
     }
 
+    /// The cell [`Self::raw`] was read from. The style and extras ids
+    /// belong to that cell's grid.
+    #[cfg(feature = "sessions")]
+    pub(crate) fn from_raw(bits: u64) -> Self {
+        Square(bits)
+    }
+
     /// The cell's base character only.
     ///
     /// This is **not** the cell's full text: combining marks, ZWJ joiners and

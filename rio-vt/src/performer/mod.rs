@@ -180,6 +180,22 @@ pub struct Machine<T: teletypewriter::EventedPty, U: EventListener> {
     event_proxy: U,
     window_id: WindowId,
     route_id: usize,
+    /// Where the reader starts from.
+    state: State,
+}
+
+/// Held by readers from a read until what they read is in the journal.
+#[cfg(feature = "sessions")]
+static READING: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
+
+/// Stop reading every terminal for good, for a process about to exit whose
+/// terminals another one will restore: what was read is journaled when
+/// this returns, or `timeout` has passed, and nothing more is read.
+#[cfg(feature = "sessions")]
+pub fn stop_reading(timeout: std::time::Duration) {
+    if let Some(stopped) = READING.try_write_for(timeout) {
+        std::mem::forget(stopped);
+    }
 }
 
 #[cfg(feature = "pty")]
@@ -197,6 +213,16 @@ where
     T: teletypewriter::EventedPty + Send + 'static,
     U: EventListener + Send + 'static,
 {
+    /// Go on parsing with `parser`, which a restored terminal may have
+    /// left in the middle of a sequence.
+    #[cfg(feature = "sessions")]
+    pub fn resume(&mut self, parser: handler::Processor) {
+        self.state = State {
+            parser,
+            sync_deadline: self.terminal.lock().sync_update_deadline(),
+        };
+    }
+
     /// The reader's control channel; the PTY takes the tokens after it.
     const CONTROL: corcovado::Token = corcovado::Token(0);
 
@@ -266,6 +292,7 @@ where
             event_proxy,
             window_id,
             route_id,
+            state: State::default(),
         })
     }
 
@@ -298,6 +325,8 @@ where
         let mut result = Ok(ReadOutcome::Budget);
         let mut held_before = None;
         let mut ended = false;
+        #[cfg(feature = "sessions")]
+        let _reading = READING.read();
 
         loop {
             // Read from the PTY.
@@ -354,7 +383,16 @@ where
                     self.let_go(terminal);
                     terminal = self.terminal.lock_reader();
                 }
+                #[cfg(feature = "sessions")]
+                terminal.record(
+                    crate::crosswords::snapshot::record::OUTPUT,
+                    &buf[parsed..end],
+                );
                 state.parser.advance(&mut *terminal, &buf[parsed..end]);
+                #[cfg(feature = "sessions")]
+                if state.parser.is_idle() {
+                    terminal.compact_journal();
+                }
                 parsed = end;
             }
             processed += unprocessed;
@@ -518,7 +556,7 @@ where
         self.spawn_writer();
         spawn_named("PTY reader", move || {
             raise_io_thread_priority();
-            let mut state = State::default();
+            let mut state = std::mem::take(&mut self.state);
             let mut buf = [0u8; READ_BUFFER_SIZE];
             let reason = self.run(&mut state, &mut buf);
             self.finish(&mut state, &mut buf, reason);

@@ -2,6 +2,8 @@
 mod compute_tests;
 #[cfg(test)]
 mod route_tests;
+#[cfg(target_os = "linux")]
+mod sessions;
 #[cfg(test)]
 mod split_tests;
 

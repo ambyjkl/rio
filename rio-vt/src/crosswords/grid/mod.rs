@@ -286,6 +286,17 @@ impl ExtrasTable {
         self.slots.len() >= u16::MAX as usize && self.free.len() < 256
     }
 
+    /// The live slots with their ids.
+    #[cfg(feature = "sessions")]
+    pub(crate) fn entries(
+        &self,
+    ) -> impl Iterator<Item = (u16, &crate::crosswords::square::Extras)> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(id, slot)| Some((id as u16, slot.as_ref()?)))
+    }
+
     /// Whether the caller should run `reclaim_extras` now: either the
     /// allocation cadence elapsed, or the id space is nearly full.
     pub fn should_reclaim(&self) -> bool {
@@ -652,6 +663,27 @@ impl<T> Grid<T> {
             .initialize(self.max_scroll_limit - self.history_size(), self.columns);
     }
 
+    /// The most lines history may hold.
+    #[cfg(feature = "sessions")]
+    pub(crate) fn max_scroll_limit(&self) -> usize {
+        self.max_scroll_limit
+    }
+
+    /// Replace every line with `rows`, oldest first; those history has
+    /// no room for are dropped. `evicted` lines came before them.
+    #[cfg(feature = "sessions")]
+    pub(crate) fn restore_rows(&mut self, mut rows: Vec<Row<T>>, evicted: u64) {
+        let dropped = rows
+            .len()
+            .saturating_sub(self.lines + self.max_scroll_limit);
+        rows.drain(..dropped);
+        // Storage counts from the bottom.
+        rows.reverse();
+        self.raw.replace_inner(rows);
+        self.total_lines_scrolled = evicted + dropped as u64;
+        self.display_offset = 0;
+    }
+
     /// This is used only for truncating before saving ref-tests.
     #[inline]
     #[allow(unused)]
@@ -901,6 +933,13 @@ impl Grid<Square> {
         if self.style_set.should_sweep() {
             self.reclaim_styles();
         }
+        self.style_set.intern(style)
+    }
+
+    /// Intern a style whose cells aren't in the grid yet, so without the
+    /// sweep that would find it unused.
+    #[cfg(feature = "sessions")]
+    pub(crate) fn intern_restored_style(&mut self, style: Style) -> StyleId {
         self.style_set.intern(style)
     }
 

@@ -136,6 +136,8 @@ pub struct ScreenWindowProperties {
     pub raw_window_handle: RawWindowHandle,
     pub raw_display_handle: RawDisplayHandle,
     pub window_id: rio_window::window::WindowId,
+    /// The tabs to restore instead of opening a new one.
+    pub restored: Option<crate::sessions::layout::Window>,
 }
 
 #[inline]
@@ -182,11 +184,12 @@ impl Screen<'_> {
         let raw_window_handle = window_properties.raw_window_handle;
         let raw_display_handle = window_properties.raw_display_handle;
         let window_id = window_properties.window_id;
+        let restored = window_properties.restored;
 
         let padding_y_top = padding_top_from_config(
             &config.navigation,
             config.margin.top,
-            1,
+            restored.as_ref().map_or(1, |window| window.tabs.len()),
             config.window.macos_use_unified_titlebar,
         );
 
@@ -331,15 +334,32 @@ impl Screen<'_> {
             margin,
         );
 
-        let context_manager = context::ContextManager::start(
-            event_proxy,
-            window_id.into(),
-            rich_text_id,
-            context_manager_config,
-            context_dimension,
-            scaled_margin,
-            sugarloaf_errors,
-        )?;
+        #[cfg(target_os = "linux")]
+        let restored = restored.and_then(|window| {
+            context::ContextManager::restore(
+                window,
+                event_proxy.clone(),
+                window_id.into(),
+                context_manager_config.clone(),
+                context_dimension,
+                scaled_margin,
+                &sugarloaf,
+            )
+        });
+        #[cfg(not(target_os = "linux"))]
+        let restored = None;
+        let context_manager = match restored {
+            Some(context_manager) => context_manager,
+            None => context::ContextManager::start(
+                event_proxy,
+                window_id.into(),
+                rich_text_id,
+                context_manager_config,
+                context_dimension,
+                scaled_margin,
+                sugarloaf_errors,
+            )?,
+        };
 
         sugarloaf.set_window_opaque(window_should_be_opaque(config));
         sugarloaf.set_background_color(Some(renderer.dynamic_background.1));

@@ -583,6 +583,11 @@ impl Processor {
         let mut performer = Performer::new(&mut self.state, handler);
         self.parser.advance(&mut performer, bytes);
     }
+
+    /// Between sequences: nothing read so far waits for more bytes.
+    pub fn is_idle(&self) -> bool {
+        self.parser.is_idle()
+    }
 }
 
 struct Performer<'a, H: Handler> {

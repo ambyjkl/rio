@@ -53,6 +53,12 @@ pub struct KittyGraphicsState {
 }
 
 impl KittyGraphicsState {
+    /// Whether an image is in the middle of its transfer.
+    #[cfg(feature = "sessions")]
+    pub(crate) fn is_transferring(&self) -> bool {
+        !self.incomplete_images.is_empty()
+    }
+
     /// Allocate a fresh image_id for an implicit transmission.
     fn allocate_image_id(&mut self) -> u32 {
         if self.next_auto_image_id < 0x80000000 {

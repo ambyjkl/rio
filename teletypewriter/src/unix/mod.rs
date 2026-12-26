@@ -16,7 +16,7 @@ use corcovado::unix::EventedFd;
 use macos::*;
 use signal_hook::consts as sigconsts;
 use signals::Signals;
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsString};
 use std::fs::File;
 use std::io;
 use std::io::Error;
@@ -24,6 +24,7 @@ use std::mem::MaybeUninit;
 use std::ops::Deref;
 use std::os::fd::OwnedFd;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -130,13 +131,21 @@ fn default_shell_command(shell: &str, args: &[String]) {
     }
 }
 
+/// How the end of the child on a pty is learned.
+enum Exits {
+    /// No child of ours is on the pty: nothing to report.
+    None,
+    Signals(Signals),
+    /// The process the child belongs to writes its wait status here.
+    Pipe(File),
+}
+
 pub struct Pty {
     pub child: Child,
     file: File,
     token: corcovado::Token,
     signals_token: corcovado::Token,
-    /// `None` when no child of ours is on the pty: nothing to report.
-    signals: Option<Signals>,
+    exits: Exits,
     child_event_emitted: bool,
     /// The read side is registered with the poll; see `stop_reading`.
     reading: bool,
@@ -144,14 +153,14 @@ pub struct Pty {
 
 impl Pty {
     /// The master reads nonblocking. Tokens are assigned at `register`.
-    fn over(child: Child, file: File, signals: Option<Signals>) -> Result<Self, Error> {
+    fn over(child: Child, file: File, exits: Exits) -> Result<Self, Error> {
         set_nonblocking(file.as_raw_fd())?;
         Ok(Self {
             child,
             file,
             token: corcovado::Token::from(0),
             signals_token: corcovado::Token::from(0),
-            signals,
+            exits,
             child_event_emitted: false,
             reading: false,
         })
@@ -245,15 +254,24 @@ impl ProcessReadWrite for Pty {
         self.reading = true;
 
         self.signals_token = token.next().unwrap();
-        if let Some(signals) = &self.signals {
-            poll.register(
+        let readable = corcovado::Ready::readable();
+        match &self.exits {
+            Exits::None => Ok(()),
+            Exits::Signals(signals) => poll.register(
                 signals,
                 self.signals_token,
-                corcovado::Ready::readable(),
+                readable,
                 corcovado::PollOpt::level(),
-            )?;
+            ),
+            // Edge, or a pipe closed without a status would be reported
+            // on every poll.
+            Exits::Pipe(pipe) => poll.register(
+                &EventedFd(&pipe.as_raw_fd()),
+                self.signals_token,
+                readable,
+                corcovado::PollOpt::edge(),
+            ),
         }
-        Ok(())
     }
 
     fn reregister(
@@ -274,10 +292,11 @@ impl ProcessReadWrite for Pty {
 
     fn deregister(&mut self, poll: &corcovado::Poll) -> io::Result<()> {
         self.stop_reading(poll)?;
-        if let Some(signals) = &self.signals {
-            poll.deregister(signals)?;
+        match &self.exits {
+            Exits::None => Ok(()),
+            Exits::Signals(signals) => poll.deregister(signals),
+            Exits::Pipe(pipe) => poll.deregister(&EventedFd(&pipe.as_raw_fd())),
         }
-        Ok(())
     }
 }
 
@@ -508,43 +527,13 @@ fn login_argv(
     argv
 }
 
-/// Creates a pseudoterminal using spawn.
-///
-/// The [`create_pty`] creates a pseudoterminal with similar behavior as tty,
-/// which is a command in Unix and Unix-like operating systems to print the file name of the
-/// terminal connected to standard input. tty stands for TeleTYpewriter.
-///
-/// `env`, when given, is applied on top of the inherited environment,
-/// overriding inherited variables of the same name. `None` inherits as-is.
-///
-/// `shell` of `None` means no program was configured: the user's default shell
-/// is looked up and, on macOS, wrapped in `/usr/bin/login` so the child gets a
-/// login session. A caller that names a program gets exactly that program,
-/// spawned directly, with no `login` in between.
-///
-/// It returns two [`Pty`] along with respective process name [`String`] and process id (`libc::pid_`)
-///
-#[allow(clippy::too_many_arguments)]
-pub fn create_pty_with_spawn(
-    shell: Option<&str>,
-    args: Vec<String>,
-    working_directory: &Option<String>,
-    env: Option<Vec<(String, String)>>,
+/// Open a pseudoterminal: its master, then its other side.
+pub fn open_pty(
     columns: u16,
     rows: u16,
     width: u16,
     height: u16,
-) -> Result<Pty, Error> {
-    // In a flatpak sandbox the shell starts on the host, which may see
-    // directories the sandbox can't, so the host checks the directory.
-    let in_flatpak = crate::in_flatpak();
-
-    #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
-    let mut is_controling_terminal = true;
-
-    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-    let is_controling_terminal = true;
-
+) -> Result<(OwnedFd, OwnedFd), Error> {
     let mut main: libc::c_int = 0;
     let mut child: libc::c_int = 0;
     let winsize = Winsize {
@@ -585,11 +574,102 @@ pub fn create_pty_with_spawn(
     }
 
     // Own both descriptors before any fallible setup so every error path
-    // closes them, including command and signal registration failures.
-    let file = unsafe { File::from_raw_fd(main) };
-    let owned_child = unsafe { OwnedFd::from_raw_fd(child) };
-    set_cloexec(main)?;
-    set_cloexec(child)?;
+    // closes them.
+    let (main, child) =
+        unsafe { (OwnedFd::from_raw_fd(main), OwnedFd::from_raw_fd(child)) };
+    set_cloexec(main.as_raw_fd())?;
+    set_cloexec(child.as_raw_fd())?;
+    Ok((main, child))
+}
+
+/// Have `builder` run on `child`, the other side of a pty, as the leader
+/// of a session of its own.
+fn run_on_pty(
+    builder: &mut Command,
+    child: OwnedFd,
+    working_directory: Option<CString>,
+    controlling: bool,
+) -> Result<(), Error> {
+    // Each Stdio owns a distinct descriptor and closes it when dropped.
+    builder.stdin(child.try_clone()?);
+    builder.stderr(child.try_clone()?);
+    let fd = child.as_raw_fd();
+    builder.stdout(child);
+
+    unsafe {
+        builder.pre_exec(move || {
+            if let Some(dir) = &working_directory {
+                libc::chdir(dir.as_ptr());
+            }
+
+            // Create a new process group.
+            let err = libc::setsid();
+            if err == -1 {
+                return Err(Error::last_os_error());
+            }
+
+            if controlling {
+                set_controlling_terminal(fd)?;
+            }
+
+            libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            libc::signal(libc::SIGALRM, libc::SIG_DFL);
+
+            // The embedding process may run with signals blocked (e.g. on a
+            // background thread); the child must not inherit that mask or
+            // Ctrl-C and friends stop working in the spawned shell.
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
+
+            Ok(())
+        });
+    }
+    Ok(())
+}
+
+/// Creates a pseudoterminal using spawn.
+///
+/// The [`create_pty`] creates a pseudoterminal with similar behavior as tty,
+/// which is a command in Unix and Unix-like operating systems to print the file name of the
+/// terminal connected to standard input. tty stands for TeleTYpewriter.
+///
+/// `env`, when given, is applied on top of the inherited environment,
+/// overriding inherited variables of the same name. `None` inherits as-is.
+///
+/// `shell` of `None` means no program was configured: the user's default shell
+/// is looked up and, on macOS, wrapped in `/usr/bin/login` so the child gets a
+/// login session. A caller that names a program gets exactly that program,
+/// spawned directly, with no `login` in between.
+///
+/// It returns two [`Pty`] along with respective process name [`String`] and process id (`libc::pid_`)
+///
+#[allow(clippy::too_many_arguments)]
+pub fn create_pty_with_spawn(
+    shell: Option<&str>,
+    args: Vec<String>,
+    working_directory: &Option<String>,
+    env: Option<Vec<(String, String)>>,
+    columns: u16,
+    rows: u16,
+    width: u16,
+    height: u16,
+) -> Result<Pty, Error> {
+    // In a flatpak sandbox the shell starts on the host, which may see
+    // directories the sandbox can't, so the host checks the directory.
+    let in_flatpak = crate::in_flatpak();
+
+    #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+    let mut is_controling_terminal = true;
+
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    let is_controling_terminal = true;
+
+    let (main, owned_child) = open_pty(columns, rows, width, height)?;
 
     let user = match ShellUser::from_env() {
         Ok(data) => data,
@@ -674,13 +754,6 @@ pub fn create_pty_with_spawn(
         }
     }
 
-    // Setup child stdin/stdout/stderr as child fd of PTY.
-    // Each Stdio owns a distinct descriptor and closes it when dropped.
-
-    builder.stdin(owned_child.try_clone()?);
-    builder.stderr(owned_child.try_clone()?);
-    builder.stdout(owned_child);
-
     builder.env("USER", user.user);
     builder.env("HOME", user.home);
     if let Some(env) = env {
@@ -698,58 +771,28 @@ pub fn create_pty_with_spawn(
             .and_then(|dir| CString::new(dir).ok())
     };
 
-    unsafe {
-        builder.pre_exec(move || {
-            if let Some(dir) = &working_directory {
-                libc::chdir(dir.as_ptr());
-            }
-
-            // Create a new process group.
-            let err = libc::setsid();
-            if err == -1 {
-                return Err(Error::last_os_error());
-            }
-
-            if is_controling_terminal {
-                set_controlling_terminal(child)?;
-            }
-
-            // No longer need child/main fds.
-            libc::close(child);
-            libc::close(main);
-
-            libc::signal(libc::SIGCHLD, libc::SIG_DFL);
-            libc::signal(libc::SIGHUP, libc::SIG_DFL);
-            libc::signal(libc::SIGINT, libc::SIG_DFL);
-            libc::signal(libc::SIGQUIT, libc::SIG_DFL);
-            libc::signal(libc::SIGTERM, libc::SIG_DFL);
-            libc::signal(libc::SIGALRM, libc::SIG_DFL);
-
-            // The embedding process may run with signals blocked (e.g. on a
-            // background thread); the child must not inherit that mask or
-            // Ctrl-C and friends stop working in the spawned shell.
-            let mut set: libc::sigset_t = std::mem::zeroed();
-            libc::sigemptyset(&mut set);
-            libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
-
-            Ok(())
-        });
-    }
+    run_on_pty(
+        &mut builder,
+        owned_child,
+        working_directory,
+        is_controling_terminal,
+    )?;
 
     // Prepare signal handling before spawning child.
     let signals = Signals::new([sigconsts::SIGCHLD])?;
 
     match builder.spawn() {
         Ok(child_process) => {
-            let ptsname: String = tty_ptsname(main).unwrap_or_else(|_| "".to_string());
+            let fd = main.as_raw_fd();
+            let ptsname: String = tty_ptsname(fd).unwrap_or_else(|_| "".to_string());
             let child_unix = Child::new(
-                main,
+                fd,
                 child_process.id() as libc::pid_t,
                 ptsname,
                 Some(child_process),
             );
 
-            Pty::over(child_unix, file, Some(signals))
+            Pty::over(child_unix, File::from(main), Exits::Signals(signals))
         }
         Err(err) => Err(Error::new(
             err.kind(),
@@ -784,7 +827,75 @@ pub fn create_pty_from_fd(
         height,
     })?;
     set_cloexec(fd)?;
-    Pty::over(child, File::from(main), None)
+    Pty::over(child, File::from(main), Exits::None)
+}
+
+/// A [`Pty`] over a master another process holds as well: `pid`, that
+/// process's child, runs on it. `exit` is a pipe the other process writes
+/// the child's wait status to. Neither closing nor dropping the pty
+/// signals the child; the other process does that.
+pub fn create_held_pty(
+    main: OwnedFd,
+    pid: libc::pid_t,
+    exit: File,
+) -> Result<Pty, Error> {
+    let fd = main.as_raw_fd();
+    let child = Child::held(fd, pid, tty_ptsname(fd)?);
+    set_cloexec(fd)?;
+    set_nonblocking(exit.as_raw_fd())?;
+    Pty::over(child, File::from(main), Exits::Pipe(exit))
+}
+
+/// What runs on a pty, spelled out so another process can start it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildCommand {
+    pub program: OsString,
+    pub args: Vec<OsString>,
+    /// The whole environment.
+    pub env: Vec<(OsString, OsString)>,
+    pub working_directory: Option<PathBuf>,
+}
+
+impl ChildCommand {
+    /// What [`create_pty_with_spawn`] would start with the same arguments.
+    #[cfg(target_os = "linux")]
+    pub fn new(
+        shell: Option<&str>,
+        args: Vec<String>,
+        working_directory: &Option<String>,
+        env: Option<Vec<(String, String)>>,
+    ) -> Self {
+        let user = ShellUser::from_env().unwrap_or_default();
+        let mut vars: std::collections::BTreeMap<OsString, OsString> =
+            std::env::vars_os().collect();
+        vars.insert("USER".into(), user.user.into());
+        vars.insert("HOME".into(), user.home.into());
+        for (key, value) in env.unwrap_or_default() {
+            vars.insert(key.into(), value.into());
+        }
+        let program = shell.unwrap_or(&user.shell);
+        Self {
+            // The other process has a working directory and search path
+            // of its own.
+            program: program.into(),
+            args: args.into_iter().map(Into::into).collect(),
+            env: vars.into_iter().collect(),
+            working_directory: crate::resolve_working_dir(working_directory)
+                .map(PathBuf::from)
+                .or_else(|| std::env::current_dir().ok()),
+        }
+    }
+
+    /// Start it on `child`, the other side of a pty.
+    pub fn spawn(self, child: OwnedFd) -> Result<std::process::Child, Error> {
+        let mut builder = Command::new(&self.program);
+        builder.args(self.args).env_clear().envs(self.env);
+        let directory = self
+            .working_directory
+            .and_then(|dir| CString::new(dir.into_os_string().into_vec()).ok());
+        run_on_pty(&mut builder, child, directory, true)?;
+        builder.spawn()
+    }
 }
 
 ///
@@ -883,7 +994,7 @@ pub fn create_pty_with_fork(
             let ptsname: String = tty_ptsname(main).unwrap_or_else(|_| "".to_string());
             let child = Child::new(main, id, ptsname, None);
 
-            Pty::over(child, file, Some(signals))
+            Pty::over(child, file, Exits::Signals(signals))
         }
         _ => Err(Error::other(format!(
             "forkpty failed using {shell_program}"
@@ -1008,7 +1119,7 @@ impl EventedPty for Pty {
 
     #[inline]
     fn has_child(&self) -> bool {
-        self.signals.is_some()
+        !matches!(self.exits, Exits::None)
     }
 
     fn stop_reading(&mut self, poll: &corcovado::Poll) -> io::Result<()> {
@@ -1022,15 +1133,30 @@ impl EventedPty for Pty {
         if self.child_event_emitted {
             return None;
         }
-        self.signals.as_mut()?.pending().next().and_then(|signal| {
-            if signal != sigconsts::SIGCHLD {
-                return None;
+        let event = match &mut self.exits {
+            Exits::None => return None,
+            Exits::Signals(signals) => {
+                if signals.pending().next()? != sigconsts::SIGCHLD {
+                    return None;
+                }
+                self.child.poll_exit().ok().flatten()?
             }
-
-            let event = self.child.poll_exit().ok().flatten()?;
-            self.child_event_emitted = true;
-            Some(event)
-        })
+            Exits::Pipe(pipe) => {
+                let mut status = [0; 4];
+                match io::Read::read_exact(pipe, &mut status) {
+                    Ok(()) => ChildEvent::Exited(Some(i32::from_ne_bytes(status))),
+                    // The process that held the child is gone, the child
+                    // may not be: the pty closing is what is left to tell.
+                    Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                        self.exits = Exits::None;
+                        return None;
+                    }
+                    Err(_) => return None,
+                }
+            }
+        };
+        self.child_event_emitted = true;
+        Some(event)
     }
 
     #[inline]
@@ -1315,10 +1441,9 @@ mod termp_tests {
 
 #[cfg(test)]
 mod working_dir_spawn_tests {
-    use super::{create_pty_with_fork, create_pty_with_spawn, Pty};
-    use crate::ProcessReadWrite;
+    use super::*;
     use std::io::Read;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::time::{Duration, Instant};
 
     /// Everything `pwd` printed before the shell exited.
@@ -1385,5 +1510,31 @@ mod working_dir_spawn_tests {
         for path in ran_in(Some("/rio/working/dir/that/does/not/exist")) {
             assert_eq!(path, here);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_held_pty_reads_its_child_and_learns_its_exit_from_the_pipe() {
+        let (main, child) = open_pty(80, 24, 0, 0).unwrap();
+        let env = vec![("HELD".to_string(), "yes".to_string())];
+        let args = vec!["-c".into(), "printf $HELD; tty; exit 7".into()];
+        let command = ChildCommand::new(Some("sh"), args, &None, Some(env));
+        let mut process = command.spawn(child).unwrap();
+
+        let mut pipe = [0; 2];
+        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+        let [read, write] = pipe.map(|fd| unsafe { File::from_raw_fd(fd) });
+        let mut pty = create_held_pty(main, process.id() as i32, read).unwrap();
+        assert_eq!(pty.next_child_event(), None);
+
+        use std::os::unix::process::ExitStatusExt;
+        let status = process.wait().unwrap().into_raw();
+        io::Write::write_all(&mut &write, &status.to_ne_bytes()).unwrap();
+        assert_eq!(
+            pty.next_child_event(),
+            Some(ChildEvent::Exited(Some(status)))
+        );
+        assert_eq!(libc::WEXITSTATUS(status), 7);
+        assert!(output(pty).starts_with("yes/dev/pts/"));
     }
 }

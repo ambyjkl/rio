@@ -24,6 +24,14 @@ mod renderer;
 mod router;
 mod scheduler;
 mod screen;
+#[cfg(target_os = "linux")]
+mod sessions;
+/// Only Linux has sessions; elsewhere there is never a layout to restore.
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+mod sessions {
+    pub mod layout;
+}
 mod shell_integration;
 mod watcher;
 
@@ -147,6 +155,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         AttachConsole(ATTACH_PARENT_PROCESS);
     }
 
+    #[cfg(target_os = "linux")]
+    if sessions::hold_if_asked() {
+        return Ok(());
+    }
+
     // Load command line options.
     let args = cli::Cli::parse();
 
@@ -178,6 +191,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let window_event_loop =
         rio_window::event_loop::EventLoop::<EventPayload>::with_user_event().build()?;
 
+    #[cfg(target_os = "linux")]
+    if config.persistent_sessions {
+        sessions::enable();
+    }
+
     let app_id = args.window_options.terminal_options.app_id;
 
     let mut application = crate::application::Application::new(
@@ -187,7 +205,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app_id,
         overrides,
     );
-    let _ = application.run(window_event_loop);
+    if let Err(err) = application.run(window_event_loop) {
+        tracing::error!("the event loop failed: {err}");
+        // Nobody asked for the terminals to be closed.
+        #[cfg(target_os = "linux")]
+        sessions::keep();
+    }
 
     #[cfg(windows)]
     unsafe {

@@ -19,6 +19,8 @@ pub mod formatter;
 pub mod grid;
 pub mod pos;
 pub mod search;
+#[cfg(feature = "sessions")]
+pub mod snapshot;
 pub mod square;
 pub mod style;
 pub mod vi_mode;
@@ -624,6 +626,11 @@ where
     keyboard_mode_idx: usize,
     inactive_keyboard_mode_stack: [u8; KEYBOARD_MODE_STACK_MAX_DEPTH],
     inactive_keyboard_mode_idx: usize,
+
+    /// Where changes are recorded, so another process can restore the
+    /// terminal; see [`snapshot::Journal`].
+    #[cfg(feature = "sessions")]
+    journal: snapshot::JournalSlot,
 }
 
 /// The focus event a program asked for with DECSET 1004: CSI I when
@@ -705,6 +712,105 @@ impl<U: EventListener> Crosswords<U> {
             keyboard_mode_idx: 0,
             inactive_keyboard_mode_stack: Default::default(),
             inactive_keyboard_mode_idx: 0,
+            #[cfg(feature = "sessions")]
+            journal: Default::default(),
+        }
+    }
+
+    /// The same terminal, reporting to `event_proxy` from here on.
+    #[cfg(feature = "sessions")]
+    fn with_listener<V: EventListener>(self, event_proxy: V) -> Crosswords<V> {
+        let Crosswords {
+            active_charset,
+            mode,
+            vi_mode_cursor,
+            semantic_escape_chars,
+            grid,
+            inactive_grid,
+            scroll_region,
+            reply_sink,
+            default_colors,
+            ui_queries_pending,
+            tabs,
+            event_proxy: _,
+            selection,
+            colors,
+            title,
+            damage,
+            graphics,
+            #[cfg(feature = "graphics")]
+            glyph_registry,
+            cursor_shape,
+            default_cursor_shape,
+            blinking_cursor,
+            default_blinking_cursor,
+            ignore_blink_mode,
+            cursor_is_default,
+            window_id,
+            route_id,
+            title_stack,
+            current_directory,
+            damage_event_in_flight,
+            sync_update_started,
+            program_status_enabled,
+            focused,
+            program_status_seen,
+            glyph_grapheme_query,
+            glyph_formats,
+            command_started_at,
+            grapheme_clustering_default,
+            modify_other_keys,
+            keyboard_mode_stack,
+            keyboard_mode_idx,
+            inactive_keyboard_mode_stack,
+            inactive_keyboard_mode_idx,
+            journal,
+        } = self;
+        Crosswords {
+            active_charset,
+            mode,
+            vi_mode_cursor,
+            semantic_escape_chars,
+            grid,
+            inactive_grid,
+            scroll_region,
+            reply_sink,
+            default_colors,
+            ui_queries_pending,
+            tabs,
+            event_proxy,
+            selection,
+            colors,
+            title,
+            damage,
+            graphics,
+            #[cfg(feature = "graphics")]
+            glyph_registry,
+            cursor_shape,
+            default_cursor_shape,
+            blinking_cursor,
+            default_blinking_cursor,
+            ignore_blink_mode,
+            cursor_is_default,
+            window_id,
+            route_id,
+            title_stack,
+            current_directory,
+            damage_event_in_flight,
+            sync_update_started,
+            program_status_enabled,
+            focused,
+            program_status_seen,
+            glyph_grapheme_query,
+            glyph_formats,
+            command_started_at,
+            grapheme_clustering_default,
+            modify_other_keys,
+            keyboard_mode_stack,
+            keyboard_mode_idx,
+            inactive_keyboard_mode_stack,
+            inactive_keyboard_mode_idx,
+            journal,
         }
     }
 
@@ -883,6 +989,8 @@ impl<U: EventListener> Crosswords<U> {
 
     #[inline]
     pub fn clear_saved_history(&mut self) {
+        #[cfg(feature = "sessions")]
+        self.record(snapshot::record::CLEAR_HISTORY, &[]);
         self.clear_screen(ClearMode::Saved);
     }
 
@@ -891,6 +999,8 @@ impl<U: EventListener> Crosswords<U> {
     /// The frontend must also request a PTY redraw so an idle shell repaints
     /// its prompt; resetting the emulator alone cannot produce shell output.
     pub fn clear_history_and_reset(&mut self) {
+        #[cfg(feature = "sessions")]
+        self.record(snapshot::record::CLEAR_AND_RESET, &[]);
         self.reset_terminal(true);
     }
 
@@ -1090,6 +1200,8 @@ impl<U: EventListener> Crosswords<U> {
             if self.graphics.cell_width != size.square_width()
                 || self.graphics.cell_height != size.square_height()
             {
+                #[cfg(feature = "sessions")]
+                self.record_resize(&size);
                 self.end_sync_update();
                 self.graphics.resize(&size);
                 let cell_w = self.graphics.cell_width.round() as usize;
@@ -1133,6 +1245,8 @@ impl<U: EventListener> Crosswords<U> {
             info!("Crosswords::resize dimensions unchanged");
             return;
         }
+        #[cfg(feature = "sessions")]
+        self.record_resize(&size);
         self.end_sync_update();
         // Move vi mode cursor with the content.
         let history_size = self.history_size();
